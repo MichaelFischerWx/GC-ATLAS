@@ -5662,13 +5662,21 @@ class GlobeApp {
             if (lat < -90 || lat > 90) return null;
             return { lat, lon };
         };
-        // Region spanned by a drag from map point a to b.
-        const dragRegion = (a, b) => ({
-            latMin: Math.min(a.lat, b.lat),
-            latMax: Math.max(a.lat, b.lat),
-            lonMin: a.lon,
-            lonMax: b.lon,
-        });
+        // Region spanned by a drag from map point a to b. The west edge is
+        // the one further left on the map, whichever way the pointer moved,
+        // so a right-to-left drag selects the box drawn, not its complement
+        // (areaMean reads lonMin > lonMax as a wrap). That happens only
+        // when the box spans the dateline on a recentred map.
+        const mapX = (lon) => ((lon - this.state.mapCenterLon + 180) % 360 + 360) % 360 - 180;
+        const dragRegion = (a, b) => {
+            const [w, e] = mapX(a.lon) <= mapX(b.lon) ? [a, b] : [b, a];
+            return {
+                latMin: Math.min(a.lat, b.lat),
+                latMax: Math.max(a.lat, b.lat),
+                lonMin: w.lon,
+                lonMax: e.lon,
+            };
+        };
         el.addEventListener('pointerdown', (e) => {
             if (!this._tsPicking) return;
             const p = mapPoint(e);
@@ -5690,9 +5698,10 @@ class GlobeApp {
             const p = mapPoint(e) || this._tsPickCurrent;
             if (p) {
                 const region = dragRegion(this._tsPickStart, p);
-                // Degenerate box guard — require at least ~0.5° span either way.
+                // Degenerate box guard — require at least ~0.5° span either
+                // way (east from lonMin, so a box across the dateline counts).
                 if (Math.abs(region.latMax - region.latMin) > 0.4
-                    && Math.abs(region.lonMax - region.lonMin) > 0.4) {
+                    && ((region.lonMax - region.lonMin) % 360 + 360) % 360 > 0.4) {
                     this.setState({ timeseriesRegion: region });
                     this._drawTimeseriesRegionOverlay(region);
                     const lbl = document.getElementById('ts-region-label');
