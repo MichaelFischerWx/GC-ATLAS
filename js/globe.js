@@ -1453,6 +1453,7 @@ class GlobeApp {
             // to the map instead of sliding with the cursor.
             if (this.particles) this.particles.onProjectionChanged();
             if (this.barbs)     this.barbs.rebuild('map');
+            this._refreshTimeseriesRegionOverlay();
         }
     }
 
@@ -1986,6 +1987,7 @@ class GlobeApp {
 
         this.rebuildCoastlines();
         this.rebuildGraticule();
+        if (mode === 'map') this._refreshTimeseriesRegionOverlay();
 
         // Wind overlays + contour labels only attach to globe or map groups;
         // in orbit mode they're hidden (orbit view is too zoomed-out for them
@@ -5764,6 +5766,14 @@ class GlobeApp {
         this._tsRegionLine.geometry.dispose();
         this._tsRegionLine.geometry = new LineSegmentsGeometry().setPositions(segs);
         this._tsRegionLine.visible = true;
+    }
+
+    // The box sits at map-plane x, which depends on mapCenterLon, and is only
+    // drawn in map view: redraw the committed box after a pan or on entering
+    // map view (e.g. bounds typed in globe view).
+    _refreshTimeseriesRegionOverlay() {
+        const r = this.state.timeseriesRegion;
+        if (r && this.state.showTimeseries && !this._tsPickStart) this._drawTimeseriesRegionOverlay(r);
     }
 
     _prefetchTimeseriesTiles() {
