@@ -4,10 +4,12 @@ ERA5 monthly_averaged_reanalysis does NOT serve χ and ψ directly (they exist
 only in 6-hourly ERA5), so we derive them via Helmholtz decomposition on the
 sphere. The decomposition splits the horizontal wind into:
 
-    v_h = -∇χ + k̂ × ∇ψ
+    v_h = ∇χ + k̂ × ∇ψ
 
 where ∇²χ = D (divergence) and ∇²ψ = ζ (vorticity). We solve the two Poisson
 equations using spherical harmonic transforms (windspharm wraps pyspharm).
+The divergent wind is +∇χ (windspharm's convention): it blows out of a χ
+minimum, so upper-level outflow sits over negative χ.
 
 Output: per-(level, month) tiles in data/tiles/pressure_levels/{chi,psi}/,
 matching the build_tiles.py format. Also writes meta.json with units and the
