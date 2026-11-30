@@ -262,14 +262,21 @@ class GlobeApp {
         this.animate();
         this.bootstrapEra5();
 
-        // Back/forward button → re-apply hash state. Guard against the
-        // write-side loop by ignoring the synthetic hashchange we'd trigger
-        // when WE write the hash; use a version counter.
-        this._urlHashInitCount = 0;
+        // A link pasted into a tab that already has the atlas open (or
+        // reached with back / forward) arrives as a hashchange: the viewer's
+        // own writes go through history.replaceState, which fires none. Open
+        // it as a fresh tab would, by reloading. A link leaves out every
+        // setting that was at its default when it was copied, so applying it
+        // as a patch kept the previous view's values for those: a plain
+        // `f=u&L=200&m=1` link pasted after an El Niño composite link showed
+        // the composite's anomaly of u (±13 m/s) under the new field, and a
+        // map link kept the last link's cross-section and Lorenz panels.
+        // The patch also skipped _syncUIFromState, so the sidebar disagreed
+        // with the view. A pending hash write would put the old state back
+        // in the address bar before the reload reads it.
         window.addEventListener('hashchange', () => {
-            if (this._urlHashWriting) return;
-            const p = decodeHashToPatch(location.hash);
-            if (Object.keys(p).length) this.setState(p);
+            clearTimeout(writeHashDebounced._t);
+            location.reload();
         });
     }
 
