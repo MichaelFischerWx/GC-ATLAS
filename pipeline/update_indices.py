@@ -292,7 +292,13 @@ def parse_psl(text: str) -> dict[str, list[float | None]]:
     # First line: "<start> <end>". Anything after the data block typically
     # starts with the missing-value sentinel (a single-number line) and
     # may then carry a description / source URL.
-    sentinels: list[float] = [-99.9, -999.0, -9.9]   # sane defaults
+    #
+    # -99.9 and -999 can't be index values, so they always count as missing.
+    # -9.9 can: applied to every file (± 0.05) it also matched five real QBO
+    # months between -9.86 and -9.93 m/s, which came out as missing. It is
+    # now used only when a file declares it (pdo.data) or declares nothing.
+    always: list[float] = [-99.9, -999.0]
+    sentinels: list[float] = []
     data_lines: list[str] = []
     for ln in lines[1:]:
         parts = ln.split()
@@ -309,7 +315,7 @@ def parse_psl(text: str) -> dict[str, list[float | None]]:
                 sentinels.append(float(parts[0]))
             except ValueError:
                 pass
-    sentinels_t = tuple(sentinels)
+    sentinels_t = tuple(always + (sentinels or [-9.9]))
     for ln in data_lines:
         parts = ln.split()
         try:
