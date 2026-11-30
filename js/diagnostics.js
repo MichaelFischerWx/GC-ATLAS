@@ -6,9 +6,10 @@
 //
 // where [v] is the zonal mean meridional wind at pressure p' and the
 // integral runs from the top of the atmosphere down to p. Sign convention:
-// ψ > 0 is counter-clockwise in (φ, p) — NH Hadley cell shows up as a
-// positive closed contour (rising at the equator, sinking at the subtropics,
-// upper-level poleward flow, lower-level equatorward return).
+// ψ > 0 for the NH Hadley cell (rising at the equator, sinking at the
+// subtropics, upper-level poleward flow, lower-level equatorward return):
+// clockwise on the panel as drawn, north to the right and pressure
+// increasing downward.
 //
 // Output values in 10⁹ kg s⁻¹ for display.
 //
@@ -37,6 +38,20 @@ import { airZonalMean, groundCells, columnStability, thetaTiles } from './air_ma
  *  tree has them (diag_source.js sourceLevels), and the surface pressure. */
 export const N2_INGREDIENTS = { pl: ['t'], sl: ['sp'], extraLevels: true };
 
+/** Tiles the ψ panel reads: v on LEVELS, plus 400 and 600 hPa where the tree
+ *  has them, and the surface pressure. ψ is an integral of [v] in p, and
+ *  between 300 and 500 hPa [v] is far from linear: the outflow ends near
+ *  300 hPa and [v] is about zero from 400 hPa down to the return flow. One
+ *  trapezoid across 300–500 hPa counts half of [v](300) over the whole layer
+ *  (January, 9°N: +0.93 m/s at 300, −0.09 at 400, +0.19 at 500 hPa), and
+ *  every level below carries the excess: the January maximum read 248 × 10⁹
+ *  kg/s on 12 levels against 229 on 14, and ψ was left at +36 at 1000 hPa on
+ *  the equator (+13 on 14 levels; July −279 → −258 and −49 → −25). ψ from
+ *  [ω] on the 700 hPa surface alone, which needs no vertical quadrature,
+ *  gives 223 and −250. Against all 37 ERA5 levels (January and July of
+ *  1991, 1994, 1997) 12 levels are 6–11 % high, 14 levels about 1 %. */
+export const PSI_INGREDIENTS = { pl: ['v'], sl: ['sp'], extraLevels: true };
+
 const A_EARTH = 6.371e6;         // m
 const G       = 9.80665;         // m s⁻²
 const OMEGA   = 7.2921e-5;       // rad s⁻¹
@@ -57,12 +72,14 @@ const N2_UNIT  = 1e-4;           // 10⁻⁴ s⁻²  (tropospheric N² ≈ 1, st
  * ψ(active climatology).
  */
 export function computeMassStreamfunction(month, { seasonal = false, source = null, anomaly = false } = {}) {
-    const res = psiValues(month, seasonal, source);
+    const isAnomaly = anomaly && source != null;
+    // The selection and its reference on one set of levels.
+    const P = sourceLevels(isAnomaly ? [source, null] : [source], PSI_INGREDIENTS.pl);
+    const res = psiValues(month, seasonal, source, P);
     if (!res) return null;
     const { psi, ground } = res;
-    const isAnomaly = anomaly && source != null;
     if (isAnomaly) {
-        const ref = psiValues(month, seasonal, null);
+        const ref = psiValues(month, seasonal, null, P);
         if (!ref) return null;
         for (let i = 0; i < psi.length; i++) {
             psi[i] -= ref.psi[i];
@@ -83,7 +100,7 @@ export function computeMassStreamfunction(month, { seasonal = false, source = nu
         values: psi,
         vmin: -absMax,
         vmax:  absMax,
-        levels: LEVELS.slice(),
+        levels: P.slice(),
         ground,
         name: isAnomaly ? 'Mass streamfunction anomaly ψ′' : 'Mass streamfunction ψ',
         units: '10⁹ kg s⁻¹',
@@ -92,11 +109,12 @@ export function computeMassStreamfunction(month, { seasonal = false, source = nu
     };
 }
 
-/** ψ(k, lat) in 10⁹ kg s⁻¹ for one time slice, with the cells that are
- *  blank as ground (air_mask.js groundCells), or null while tiles load. */
-function psiValues(month, seasonal, source) {
+/** ψ(k, lat) in 10⁹ kg s⁻¹ on the levels `P` (hPa) for one time slice,
+ *  with the cells that are blank as ground (air_mask.js groundCells), or
+ *  null while tiles load. */
+function psiValues(month, seasonal, source, P) {
     const { nlat, nlon } = GRID;
-    const nlev = LEVELS.length;
+    const nlev = P.length;
     const SP = sourceMonth('sp', month, null, source, seasonal);   // hPa
     if (!SP) return null;
 
@@ -104,9 +122,9 @@ function psiValues(month, seasonal, source) {
     // circle (its cells with a value) — NaN-aware.
     const vzm = new Float32Array(nlev * nlat);
     for (let k = 0; k < nlev; k++) {
-        const tile = sourceMonth('v', month, LEVELS[k], source, seasonal);
+        const tile = sourceMonth('v', month, P[k], source, seasonal);
         if (!tile) return null;
-        const p = LEVELS[k];
+        const p = P[k];
         for (let i = 0; i < nlat; i++) {
             let s = 0, n = 0;
             const row = i * nlon;
@@ -119,7 +137,7 @@ function psiValues(month, seasonal, source) {
             vzm[k * nlat + i] = n > 0 ? s / n : NaN;
         }
     }
-    const ground = groundCells(SP);
+    const ground = groundCells(SP, P);
 
     // Integrate from TOA (k=0, small p) downward with the trapezoidal rule.
     // dp is in Pa so ψ comes out in kg/s. Ground cells keep integrating
@@ -138,7 +156,7 @@ function psiValues(month, seasonal, source) {
                 psi[k * nlat + i] = NaN;
                 continue;
             }
-            const dp = (LEVELS[k] - LEVELS[k - 1]) * 100;   // hPa → Pa
+            const dp = (P[k] - P[k - 1]) * 100;   // hPa → Pa
             accum += 0.5 * (v0 + v1) * dp;
             psi[k * nlat + i] = ground[k * nlat + i] ? NaN : scale * accum / PSI_UNIT;
         }

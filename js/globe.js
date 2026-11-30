@@ -22,7 +22,7 @@ import { greatCircleArc, linearLatLonArc, latLonToVec3, gcDistanceKm, greatCircl
 import { loadManifest, onFieldLoaded, onTileProgress, isReady as era5Ready, prefetchField, cachedMonth, registerClamps, setActivePeriod, getActivePeriod, getManifest, perYearHasMonth, latestPerYearMonth, activePeriodLabel, windowMonths, windowSlots, windowYearsLabel } from './era5.js';
 import { decompose, annualMeanFrom, aggregatedDecompositionRange } from './decompose.js';
 import { HoverProbe } from './hover.js';
-import { computeMassStreamfunction, computeAngularMomentum, computeBruntVaisala, computeGeostrophicWind, N2_INGREDIENTS } from './diagnostics.js';
+import { computeMassStreamfunction, computeAngularMomentum, computeBruntVaisala, computeGeostrophicWind, N2_INGREDIENTS, PSI_INGREDIENTS } from './diagnostics.js';
 import { computeEPFlux, EP_FLUX_INGREDIENTS } from './ep_flux.js';
 import { computeLorenzCycle, LORENZ_INGREDIENTS } from './lorenz.js';
 import { buildMBudgetView } from './m_budget.js';
@@ -73,7 +73,7 @@ const MAP_H = 2;
 // torque). One table drives both the prefetch and the "re-render when an
 // ingredient lands" check.
 const XS_DIAG_INGREDIENTS = {
-    psi:     { pl: ['v'],                          sl: ['sp'] },
+    psi:     PSI_INGREDIENTS,
     M:       { pl: ['u'],                          sl: ['sp'] },
     ug:      { pl: ['z'],                          sl: ['sp'] },
     N2:      N2_INGREDIENTS,
@@ -3112,11 +3112,14 @@ class GlobeApp {
                 // Accurate footer per diagnostic.
                 const ref = activePeriodLabel();
                 // Diagnostics that read 400 and 600 hPa where the tree has them.
-                const extra = zm.type === 'pl' && zm.levels.length > LEVELS.length ? ' · with 400 and 600 hPa' : '';
+                // (Asked of the levels themselves: a section cropped at 100 hPa
+                // has as many rows with them as the full one has without.)
+                const extra = zm.type === 'pl' && zm.levels.includes(400) ? ' · with 400 and 600 hPa' : '';
                 const desc = {
-                    psi: anomaly
+                    psi: (anomaly
                         ? `ψ′ = ψ(selection) − ψ(${ref}) · ψ = (2π a cos φ / g) · ∫₀ᵖ [v] dp`
-                        : 'ψ(φ, p) = (2π a cos φ / g) · ∫₀ᵖ [v] dp',
+                        : 'ψ(φ, p) = (2π a cos φ / g) · ∫₀ᵖ [v] dp')
+                        + (extra || ' · 12 levels: reads ~9 % high (no 400, 600 hPa in this tree)'),
                     M:   'M = (Ω a cos φ + [u]) · a cos φ · [u] over the air · hatched: below ground',
                     ug:  '[u_g] = -(g/f) · [∂z/∂y] over the air · masked |φ| < 5° (f → 0) · hatched: below ground',
                     N2:  `N² = -(g²p / R T θ) · [∂θ/∂p] over the air · ∂θ/∂p in ln p${extra} · static stability · hatched: below ground`,
