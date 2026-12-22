@@ -23,8 +23,9 @@
 // (⟨·⟩ denotes the area-weighted horizontal mean over the globe.)
 //
 // The leading factor is R/(2g), NOT cp/(2g) — this matches the canonical
-// Holton-Hakim / Vallis / Tian-Zhang derivation and reproduces Peixoto-Oort
-// 1992's P_M ≈ 4 MJ/m². An earlier draft used cp/(2g) and overshot by ~3.5×.
+// Holton-Hakim / Vallis / Tian-Zhang derivation and gives P_M ≈ 4 MJ/m²
+// (area-mean reference), next to the 4.3 of Li et al. (2007, ERA-40). An
+// earlier draft used cp/(2g) and overshot by ~3.5×.
 //
 // Conversions (W/m²):
 //   C(P_M → P_E) = -(R/g) · ∫ ⟨v*T*⟩ / (γ p) · ∂[T]/∂y · dp
