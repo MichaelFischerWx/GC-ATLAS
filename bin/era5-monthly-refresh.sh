@@ -142,11 +142,20 @@ python pipeline/validate_manifest.py --root data/tiles_per_year --min-first-year
 # per-file progress bars out of the log. The manifest goes up gzip-encoded
 # (-Z: ~6x smaller on the wire, browsers decode transparently) with a short
 # must-revalidate cache so clients pick up new months quickly.
-log "8/9  gsutil rsync data/tiles_per_year/ → $BUCKET/tiles_per_year/"
+# Once a packed copy of the tree exists (pipeline/pack_tiles.py, a third
+# smaller) it is what the bucket holds: bring it up to date and upload that.
+# The unpacked tiles would otherwise replace it.
+PUBLISH=data/tiles_per_year
+if [ -f data_packed/tiles_per_year/manifest.json ]; then
+    PUBLISH=data_packed/tiles_per_year
+    log "8/9  pack_tiles.py --src data/tiles_per_year --dst $PUBLISH"
+    python pipeline/pack_tiles.py --src data/tiles_per_year --dst "$PUBLISH" >> "$LOG" 2>&1 || fail "pack_tiles.py"
+fi
+log "8/9  gsutil rsync $PUBLISH/ → $BUCKET/tiles_per_year/"
 gsutil -q -m rsync -r -x '.*__add_.*|manifest\.json$' \
-    data/tiles_per_year/ "$BUCKET/tiles_per_year/" >> "$LOG" 2>&1 || fail "gsutil rsync"
+    "$PUBLISH/" "$BUCKET/tiles_per_year/" >> "$LOG" 2>&1 || fail "gsutil rsync"
 gsutil -q -h "Cache-Control:public,max-age=300,must-revalidate" \
-    cp -Z data/tiles_per_year/manifest.json "$BUCKET/tiles_per_year/manifest.json" >> "$LOG" 2>&1 \
+    cp -Z "$PUBLISH/manifest.json" "$BUCKET/tiles_per_year/manifest.json" >> "$LOG" 2>&1 \
     || fail "manifest upload"
 
 # 9. Climate indices for the composite builder. Non-fatal: a provider being
