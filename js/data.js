@@ -10,6 +10,8 @@
 // the renderer works offline / before real tiles are staged.
 
 import { requestField as requestEra5, availableLevels, cachedMonth, getManifest, perYearHasMonth, getActivePeriod, windowSlots } from './era5.js';
+import { percentileBounds } from './stats.js';
+import { RECIPES, EDDY_FIELDS, STATE_FIELDS, BUDGET_FIELDS } from './derived_fields.js';
 
 // Does the manifest for `period` carry pipeline-materialised std tiles for
 // this derived field? Used to un-gate σ-anom on wspd / mse / dls once the
@@ -49,7 +51,7 @@ export function expectedTilesForView(state) {
     if (!meta) return 1;
 
     const N_LEVELS = 12;
-    const isTheta = vCoord === 'theta' && meta.type === 'pl';
+    const isTheta = vCoord === 'theta' && meta.type === 'pl' && !meta.pressureOnly;
     const perIngredient = isTheta ? N_LEVELS : 1;
 
     // Ingredient count by field type for the PRIMARY view (the thing that
@@ -60,7 +62,10 @@ export function expectedTilesForView(state) {
     // exceeds this floor, so no undercount visible to the user.
     let ingredients;
     let needsTCube = isTheta;
-    if (meta.type === 'sl') {
+    if (meta.recipe) {
+        ingredients = fieldIngredients(field, state.level).length;
+        needsTCube = false;
+    } else if (meta.type === 'sl') {
         ingredients = SL_DERIVED[field]?.from.length ?? 1;
         needsTCube = false;
     } else if (field === 'pv') {
@@ -110,7 +115,7 @@ export function hasCachedIngredients(name, { month, level, coord = 'pressure', t
     const period = year != null ? 'per_year' : 'default';
     const has = (n, lvl) => !!cachedMonth(n, month, lvl, 'mean', period, year);
 
-    if (SL_DERIVED[name]) return SL_DERIVED[name].from.every(n => has(n, null));
+    if (SL_DERIVED[name] || RECIPES[name]) return fieldIngredients(name, level).every(g => has(g.name, g.level));
     if (meta.type === 'sl') return has(name, null);
 
     const isTheta = coord === 'theta';
@@ -168,86 +173,91 @@ const VI_ENERGY_NOTE = 'Monthly mean of hourly column fluxes, transients include
     + 'read energy transport from the zonal integral (cross-section panel → Meridional '
     + 'transport) or from the divergence field, not from this map.';
 export const FIELDS = {
-    t:    { type: 'pl', group: 'Dynamics',           name: 'Temperature',              units: 'K',       cmap: 'plasma',   defaultLevel: 500, contour: 10, clamp: { lo: 0.005, hi: 0.995 } },
-    u:    { type: 'pl', group: 'Dynamics',           name: 'Zonal wind (u)',           units: 'm s⁻¹',   cmap: 'RdBu_r',  defaultLevel: 200, contour: 10, symmetric: true },
-    v:    { type: 'pl', group: 'Dynamics',           name: 'Meridional wind (v)',      units: 'm s⁻¹',   cmap: 'RdBu_r',  defaultLevel: 200, contour: 5, symmetric: true },
-    wspd: { type: 'pl', group: 'Dynamics',           name: 'Wind speed (|V|)',         units: 'm s⁻¹',   cmap: 'viridis',   defaultLevel: 200, derived: true, contour: 10 },
-    vo:   { type: 'pl', group: 'Dynamics',           name: 'Relative vorticity (ζ)',   units: '10⁻⁵ s⁻¹', cmap: 'RdBu_r', defaultLevel: 500, contour: 2,  clamp: { lo: 0.03, hi: 0.97 }, symmetric: true },
-    d:    { type: 'pl', group: 'Dynamics',           name: 'Horizontal divergence',    units: '10⁻⁵ s⁻¹', cmap: 'RdBu_r', defaultLevel: 200, contour: 1,  clamp: { lo: 0.03, hi: 0.97 }, symmetric: true },
-    w:    { type: 'pl', group: 'Dynamics',           name: 'Vertical velocity (ω)',    units: 'Pa s⁻¹',  cmap: 'RdBu_r',  defaultLevel: 500, contour: 0.05, clamp: { lo: 0.05, hi: 0.95 }, symmetric: true },
-    z:    { type: 'pl', group: 'Dynamics',           name: 'Geopotential height',      units: 'm',       cmap: 'viridis', defaultLevel: 500, contour: 60, clamp: { lo: 0.005, hi: 0.995 } },
-    psi:  { type: 'pl', group: 'Dynamics',           name: 'Streamfunction (ψ)',       units: '10⁶ m² s⁻¹', cmap: 'RdBu_r', defaultLevel: 200, contour: 20, symmetric: true },
-    chi:  { type: 'pl', group: 'Dynamics',           name: 'Velocity potential (χ)',   units: '10⁶ m² s⁻¹', cmap: 'RdBu_r', defaultLevel: 200, contour: 2, symmetric: true },
-    q:    { type: 'pl', group: 'Moisture',           name: 'Specific humidity',        units: 'g kg⁻¹',  cmap: 'thalo',   defaultLevel: 850, contour: 2, clamp: { lo: 0.0, hi: 0.99 } },
-    r:    { type: 'pl', group: 'Moisture',           name: 'Relative humidity',        units: '%',       cmap: 'thalo',   defaultLevel: 700, contour: 10, clamp: { lo: 0.0, hi: 0.995 } },
+    t:    { type: 'pl', name: 'Temperature',              units: 'K',       cmap: 'plasma',   defaultLevel: 500, contour: 10, clamp: { lo: 0.005, hi: 0.995 } },
+    u:    { type: 'pl', name: 'Zonal wind (u)',           units: 'm s⁻¹',   cmap: 'RdBu_r',  defaultLevel: 200, contour: 10, symmetric: true },
+    v:    { type: 'pl', name: 'Meridional wind (v)',      units: 'm s⁻¹',   cmap: 'RdBu_r',  defaultLevel: 200, contour: 5, symmetric: true },
+    wspd: { type: 'pl', name: 'Wind speed (|V|)',         units: 'm s⁻¹',   cmap: 'viridis',   defaultLevel: 200, derived: true, contour: 10 },
+    vo:   { type: 'pl', name: 'Relative vorticity (ζ)',   units: '10⁻⁵ s⁻¹', cmap: 'RdBu_r', defaultLevel: 500, contour: 2,  clamp: { lo: 0.03, hi: 0.97 }, symmetric: true },
+    d:    { type: 'pl', name: 'Horizontal divergence',    units: '10⁻⁵ s⁻¹', cmap: 'RdBu_r', defaultLevel: 200, contour: 1,  clamp: { lo: 0.03, hi: 0.97 }, symmetric: true },
+    w:    { type: 'pl', name: 'Vertical velocity (ω)',    units: 'Pa s⁻¹',  cmap: 'RdBu_r',  defaultLevel: 500, contour: 0.05, clamp: { lo: 0.05, hi: 0.95 }, symmetric: true },
+    z:    { type: 'pl', name: 'Geopotential height',      units: 'm',       cmap: 'viridis', defaultLevel: 500, contour: 60, clamp: { lo: 0.005, hi: 0.995 } },
+    psi:  { type: 'pl', name: 'Streamfunction of the wind (ψ)', units: '10⁶ m² s⁻¹', cmap: 'RdBu_r', defaultLevel: 200, contour: 20, symmetric: true },
+    chi:  { type: 'pl', name: 'Velocity potential (χ)',   units: '10⁶ m² s⁻¹', cmap: 'RdBu_r', defaultLevel: 200, contour: 2, symmetric: true },
+    q:    { type: 'pl', name: 'Specific humidity',        units: 'g kg⁻¹',  cmap: 'thalo',   defaultLevel: 850, contour: 2, clamp: { lo: 0.0, hi: 0.99 } },
+    r:    { type: 'pl', name: 'Relative humidity',        units: '%',       cmap: 'thalo',   defaultLevel: 700, contour: 10, clamp: { lo: 0.0, hi: 0.995 } },
     // displayCap: stratospheric PV reaches hundreds of PVU; ±10 keeps the
     // tropospheric ribbon and the 2-PVU tropopause readable (globe + sections).
-    pv:   { type: 'pl', group: 'Derived & PV',       name: 'Ertel PV',                 units: 'PVU',     cmap: 'RdBu_r',  defaultLevel: 330, contour: 1, derived: true, thetaOnly: true, symmetric: true, displayCap: 10 },
-    mse:  { type: 'pl', group: 'Derived & PV',       name: 'Moist static energy (h/c_p)', units: 'K',    cmap: 'magma',   defaultLevel: 850, contour: 5, derived: true, clamp: { lo: 0.005, hi: 0.995 } },
-    t2m:  { type: 'sl', group: 'Surface',            name: '2-m temperature',          units: 'K',       cmap: 'plasma',   contour: 5 },
-    d2m:  { type: 'sl', group: 'Surface',            name: '2-m dewpoint',             units: 'K',       cmap: 'plasma',   contour: 5 },
-    sst:  { type: 'sl', group: 'Surface',            name: 'Sea surface temperature',  units: 'K',       cmap: 'plasma',   contour: 2 },
-    msl:  { type: 'sl', group: 'Surface',            name: 'Mean sea-level pressure',  units: 'hPa',     cmap: 'plasma',  contour: 4 },
+    pv:   { type: 'pl', name: 'Ertel PV',                 units: 'PVU',     cmap: 'RdBu_r',  defaultLevel: 330, contour: 1, derived: true, thetaOnly: true, symmetric: true, displayCap: 10 },
+    mse:  { type: 'pl', name: 'Moist static energy (h/c_p)', units: 'K',    cmap: 'magma',   defaultLevel: 850, contour: 5, derived: true, clamp: { lo: 0.005, hi: 0.995 } },
+    // Computed from existing tiles, the transient-eddy group included
+    // (derived_fields.js).
+    ...STATE_FIELDS,
+    ...EDDY_FIELDS,
+    t2m:  { type: 'sl', name: '2-m temperature',          units: 'K',       cmap: 'plasma',   contour: 5 },
+    d2m:  { type: 'sl', name: '2-m dewpoint',             units: 'K',       cmap: 'plasma',   contour: 5 },
+    sst:  { type: 'sl', name: 'Sea surface temperature',  units: 'K',       cmap: 'plasma',   contour: 2 },
+    msl:  { type: 'sl', name: 'Mean sea-level pressure',  units: 'hPa',     cmap: 'plasma',  contour: 4 },
     // Deep-layer shear: |⟨V_200⟩ − ⟨V_850⟩|, magnitude of the difference of
     // the monthly-mean wind vectors at 200 hPa minus 850 hPa. Useful for TC
     // genesis climatology (Gray 1968) but UNDERESTIMATES instantaneous
     // shear because the magnitude of the mean vector ≤ the mean of the
     // magnitudes (Jensen). For operational TC work prefer ⟨|V_200−V_850|⟩
     // computed from daily winds.
-    dls:  { type: 'sl', group: 'Derived & PV',       name: 'Deep-layer shear (mean-flow)', units: 'm s⁻¹', cmap: 'magma',   contour: 5, derived: true,
+    dls:  { type: 'sl', name: 'Deep-layer shear (mean-flow)', units: 'm s⁻¹', cmap: 'magma',   contour: 5, derived: true,
             note: '|⟨V₂₀₀⟩ − ⟨V₈₅₀⟩| from monthly-mean winds. Underestimates the climatology of instantaneous shear (Jensen) — for TC-genesis thresholds use a daily-resolved product.' },
-    sp:   { type: 'sl', group: 'Surface',            name: 'Surface pressure',         units: 'hPa',     cmap: 'plasma',  contour: 20, clamp: { lo: 0.005, hi: 0.995 } },
-    blh:  { type: 'sl', group: 'Surface',            name: 'Boundary-layer height',    units: 'm',       cmap: 'plasma',  contour: 200 },
-    tcwv: { type: 'sl', group: 'Moisture',           name: 'Precipitable water (TCWV)', units: 'kg m⁻²', cmap: 'thalo',   contour: 5 },
-    tp:   { type: 'sl', group: 'Moisture',           name: 'Total precipitation',      units: 'mm day⁻¹', cmap: 'thalo',  contour: 2,  clamp: { lo: 0.0, hi: 0.99 } },
-    ews:  { type: 'sl', group: 'Surface fluxes',     name: 'Eastward surface stress',  units: 'N m⁻²',  cmap: 'RdBu_r',  contour: 0.05, symmetric: true },
-    sshf: { type: 'sl', group: 'Surface fluxes',     name: 'Surface sensible heat flux', units: 'W m⁻²', cmap: 'RdBu_r',  contour: 20, symmetric: true },
-    slhf: { type: 'sl', group: 'Surface fluxes',     name: 'Surface latent heat flux',   units: 'W m⁻²', cmap: 'RdBu_r',  contour: 25, symmetric: true },
-    ssr:  { type: 'sl', group: 'Surface fluxes',     name: 'Surface net SW radiation',   units: 'W m⁻²', cmap: 'plasma',  contour: 25 },
-    str:  { type: 'sl', group: 'Surface fluxes',     name: 'Surface net LW radiation',   units: 'W m⁻²', cmap: 'RdBu_r',  contour: 10, symmetric: true },
-    tisr: { type: 'sl', group: 'TOA',                name: 'TOA incoming solar',         units: 'W m⁻²', cmap: 'plasma',  contour: 50 },
-    tsr:  { type: 'sl', group: 'TOA',                name: 'Absorbed solar (ASR, net SW)', units: 'W m⁻²', cmap: 'plasma', contour: 25 },
+    sp:   { type: 'sl', name: 'Surface pressure',         units: 'hPa',     cmap: 'plasma',  contour: 20, clamp: { lo: 0.005, hi: 0.995 } },
+    blh:  { type: 'sl', name: 'Boundary-layer height',    units: 'm',       cmap: 'plasma',  contour: 200 },
+    tcwv: { type: 'sl', name: 'Precipitable water (TCWV)', units: 'kg m⁻²', cmap: 'thalo',   contour: 5 },
+    tp:   { type: 'sl', name: 'Total precipitation',      units: 'mm day⁻¹', cmap: 'thalo',  contour: 2,  clamp: { lo: 0.0, hi: 0.99 } },
+    ews:  { type: 'sl', name: 'Eastward surface stress',  units: 'N m⁻²',  cmap: 'RdBu_r',  contour: 0.05, symmetric: true },
+    sshf: { type: 'sl', name: 'Surface sensible heat flux', units: 'W m⁻²', cmap: 'RdBu_r',  contour: 20, symmetric: true },
+    slhf: { type: 'sl', name: 'Surface latent heat flux',   units: 'W m⁻²', cmap: 'RdBu_r',  contour: 25, symmetric: true },
+    ssr:  { type: 'sl', name: 'Surface net SW radiation',   units: 'W m⁻²', cmap: 'plasma',  contour: 25 },
+    str:  { type: 'sl', name: 'Surface net LW radiation',   units: 'W m⁻²', cmap: 'RdBu_r',  contour: 10, symmetric: true },
+    tisr: { type: 'sl', name: 'TOA incoming solar',         units: 'W m⁻²', cmap: 'plasma',  contour: 50 },
+    tsr:  { type: 'sl', name: 'Absorbed solar (ASR, net SW)', units: 'W m⁻²', cmap: 'plasma', contour: 25 },
     // TOA fields derived from single-level tiles (SL_DERIVED below). They
     // follow the globe's year / composite like raw tiles do.
-    olr:  { type: 'sl', group: 'TOA',                name: 'Outgoing longwave (OLR)',    units: 'W m⁻²', cmap: 'magma',   contour: 20, derived: true, slDerived: true },
-    netrad: { type: 'sl', group: 'TOA',              name: 'Net TOA radiation (ASR − OLR)', units: 'W m⁻²', cmap: 'RdBu_r', contour: 25, symmetric: true, derived: true, slDerived: true,
+    olr:  { type: 'sl', name: 'Outgoing longwave (OLR)',    units: 'W m⁻²', cmap: 'magma',   contour: 20, derived: true, slDerived: true },
+    netrad: { type: 'sl', name: 'Net TOA radiation (ASR − OLR)', units: 'W m⁻²', cmap: 'RdBu_r', contour: 25, symmetric: true, derived: true, slDerived: true,
             note: 'A single month mostly shows the seasonal heat storage. In the annual mean the tropics gain and high latitudes lose energy — the difference the circulation carries poleward (cross-section panel → Meridional transport).' },
-    albedo: { type: 'sl', group: 'TOA',              name: 'Planetary albedo (1 − ASR / S↓)', units: '%', cmap: 'viridis', contour: 10, derived: true, slDerived: true,
+    albedo: { type: 'sl', name: 'Planetary albedo (1 − ASR / S↓)', units: '%', cmap: 'viridis', contour: 10, derived: true, slDerived: true,
             note: 'Ratio of the monthly means. Masked where the month-mean insolation is below 10 W m⁻² (polar night).' },
-    swcre: { type: 'sl', group: 'TOA',               name: 'Shortwave cloud radiative effect', units: 'W m⁻²', cmap: 'RdBu_r', contour: 20, symmetric: true, derived: true, slDerived: true,
+    swcre: { type: 'sl', name: 'Shortwave cloud radiative effect', units: 'W m⁻²', cmap: 'RdBu_r', contour: 20, symmetric: true, derived: true, slDerived: true,
             note: 'ASR − clear-sky ASR. ERA5 clear-sky fluxes rerun the radiation with the clouds removed from the same column (method II), unlike CERES, which samples cloud-free scenes.' },
-    lwcre: { type: 'sl', group: 'TOA',               name: 'Longwave cloud radiative effect', units: 'W m⁻²', cmap: 'RdBu_r', contour: 10, symmetric: true, derived: true, slDerived: true,
+    lwcre: { type: 'sl', name: 'Longwave cloud radiative effect', units: 'W m⁻²', cmap: 'RdBu_r', contour: 10, symmetric: true, derived: true, slDerived: true,
             note: 'Clear-sky OLR − OLR. ERA5 clear-sky fluxes rerun the radiation with the clouds removed from the same column (method II).' },
-    netcre: { type: 'sl', group: 'TOA',              name: 'Net cloud radiative effect', units: 'W m⁻²', cmap: 'RdBu_r', contour: 10, symmetric: true, derived: true, slDerived: true },
+    netcre: { type: 'sl', name: 'Net cloud radiative effect', units: 'W m⁻²', cmap: 'RdBu_r', contour: 10, symmetric: true, derived: true, slDerived: true },
     // ERA5's TOA longwave is net DOWNWARD, i.e. −OLR. Kept for shared links
     // (f=ttr) and as an ingredient; hidden so the picker doesn't list OLR
     // twice with opposite signs.
-    ttr:  { type: 'sl', group: 'TOA',                name: 'TOA net longwave (ttr = −OLR)', units: 'W m⁻²', cmap: 'magma', contour: 20, hidden: true },
-    tsrc: { type: 'sl', group: '_internal',          name: 'TOA net shortwave, clear sky', units: 'W m⁻²', cmap: 'plasma', hidden: true },
-    ttrc: { type: 'sl', group: '_internal',          name: 'TOA net longwave, clear sky',  units: 'W m⁻²', cmap: 'magma',  hidden: true },
+    ttr:  { type: 'sl', name: 'TOA net longwave (ttr = −OLR)', units: 'W m⁻²', cmap: 'magma', contour: 20, hidden: true },
+    tsrc: { type: 'sl', name: 'TOA net shortwave, clear sky', units: 'W m⁻²', cmap: 'plasma', hidden: true },
+    ttrc: { type: 'sl', name: 'TOA net longwave, clear sky',  units: 'W m⁻²', cmap: 'magma',  hidden: true },
     // ── Vertically integrated (column) fluxes. ERA5 integrates these on
     // model levels every hour, so their monthly means include the transient
     // eddies that the monthly-mean u, v, T, q tiles cannot carry.
-    vitoen: { type: 'sl', group: 'Column energy transport', name: 'Northward total-energy flux', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 2,  symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
-    vitoee: { type: 'sl', group: 'Column energy transport', name: 'Eastward total-energy flux',  units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 5,  symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
-    vithen: { type: 'sl', group: 'Column energy transport', name: 'Northward enthalpy flux (c_pT·v)', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 2, symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
-    vign:   { type: 'sl', group: 'Column energy transport', name: 'Northward geopotential flux (Φ·v)', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 1, symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
-    viken:  { type: 'sl', group: 'Column energy transport', name: 'Northward kinetic-energy flux', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 0.02, symmetric: true, clamp: { lo: 0.005, hi: 0.995 } },
-    viwvn:  { type: 'sl', group: 'Column moisture & mass', name: 'Northward water-vapour flux', units: 'kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 50,  symmetric: true },
-    viwve:  { type: 'sl', group: 'Column moisture & mass', name: 'Eastward water-vapour flux',  units: 'kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 100, symmetric: true },
-    ivt:    { type: 'sl', group: 'Column moisture & mass', name: 'Vapour transport |⟨Q⟩| (IVT)', units: 'kg m⁻¹ s⁻¹', cmap: 'thalo', contour: 50, derived: true, slDerived: true,
+    vitoen: { type: 'sl', name: 'Northward total-energy flux', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 2,  symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
+    vitoee: { type: 'sl', name: 'Eastward total-energy flux',  units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 5,  symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
+    vithen: { type: 'sl', name: 'Northward enthalpy flux (c_pT·v)', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 2, symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
+    vign:   { type: 'sl', name: 'Northward geopotential flux (Φ·v)', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 1, symmetric: true, clamp: { lo: 0.005, hi: 0.995 }, note: VI_ENERGY_NOTE },
+    viken:  { type: 'sl', name: 'Northward kinetic-energy flux', units: '10⁹ W m⁻¹', cmap: 'RdBu_r', contour: 0.02, symmetric: true, clamp: { lo: 0.005, hi: 0.995 } },
+    viwvn:  { type: 'sl', name: 'Northward water-vapour flux', units: 'kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 50,  symmetric: true },
+    viwve:  { type: 'sl', name: 'Eastward water-vapour flux',  units: 'kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 100, symmetric: true },
+    ivt:    { type: 'sl', name: 'Vapour transport |⟨Q⟩| (IVT)', units: 'kg m⁻¹ s⁻¹', cmap: 'thalo', contour: 50, derived: true, slDerived: true,
             note: 'Magnitude of the monthly-mean vapour-flux vector. It is smaller than the mean of the hourly IVT magnitudes that atmospheric-river thresholds (≈250 kg m⁻¹ s⁻¹) refer to.' },
-    viman:  { type: 'sl', group: 'Column moisture & mass', name: 'Northward column mass flux', units: '10³ kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 5,  symmetric: true, clamp: { lo: 0.005, hi: 0.995 } },
-    vimae:  { type: 'sl', group: 'Column moisture & mass', name: 'Eastward column mass flux',  units: '10³ kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 20, symmetric: true, clamp: { lo: 0.005, hi: 0.995 } },
-    viwvd:  { type: 'sl', group: 'Column moisture & mass', name: 'Vapour-flux divergence', units: 'mm day⁻¹', cmap: 'RdBu_r', contour: 2, symmetric: true, clamp: { lo: 0.02, hi: 0.98 },
+    viman:  { type: 'sl', name: 'Northward column mass flux', units: '10³ kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 5,  symmetric: true, clamp: { lo: 0.005, hi: 0.995 } },
+    vimae:  { type: 'sl', name: 'Eastward column mass flux',  units: '10³ kg m⁻¹ s⁻¹', cmap: 'RdBu_r', contour: 20, symmetric: true, clamp: { lo: 0.005, hi: 0.995 } },
+    viwvd:  { type: 'sl', name: 'Vapour-flux divergence', units: 'mm day⁻¹', cmap: 'RdBu_r', contour: 2, symmetric: true, clamp: { lo: 0.02, hi: 0.98 },
             note: '∇·∫q v dp/g ≈ E − P − ∂TCWV/∂t: positive where the column exports moisture (subtropical oceans), negative where it converges (ITCZ, monsoons, storm tracks). Hourly fluxes, not mass-corrected — noisy over steep terrain.' },
-    vitoed: { type: 'sl', group: 'Column energy transport', name: 'Total-energy-flux divergence', units: 'W m⁻²', cmap: 'RdBu_r', contour: 25, symmetric: true, clamp: { lo: 0.02, hi: 0.98 },
+    vitoed: { type: 'sl', name: 'Total-energy-flux divergence', units: 'W m⁻²', cmap: 'RdBu_r', contour: 25, symmetric: true, clamp: { lo: 0.02, hi: 0.98 },
             note: '∇·∫(c_pT + Φ + L_v q + k) v dp/g ≈ net TOA − net surface flux − storage. Hourly fluxes, not mass-corrected — noisy over steep terrain.' },
+    ...BUDGET_FIELDS,
     // 10-m winds — surface-level u/v used by the particle/barb overlay when
     // a single-level field is displayed. Hidden from the field dropdown
     // (they're an overlay source, not a primary display field).
-    u10:  { type: 'sl', group: '_internal',          name: '10-m zonal wind',            units: 'm s⁻¹', cmap: 'RdBu_r',  symmetric: true, hidden: true },
-    v10:  { type: 'sl', group: '_internal',          name: '10-m meridional wind',       units: 'm s⁻¹', cmap: 'RdBu_r',  symmetric: true, hidden: true },
+    u10:  { type: 'sl', name: '10-m zonal wind',            units: 'm s⁻¹', cmap: 'RdBu_r',  symmetric: true, hidden: true },
+    v10:  { type: 'sl', name: '10-m meridional wind',       units: 'm s⁻¹', cmap: 'RdBu_r',  symmetric: true, hidden: true },
 };
 
 // Single-level fields derived point-wise from other single-level tiles
@@ -273,6 +283,7 @@ export function fieldIngredients(name, level) {
     const meta = FIELDS[name];
     if (!meta) return [];
     if (SL_DERIVED[name]) return SL_DERIVED[name].from.map((n) => ({ name: n, level: null }));
+    if (RECIPES[name]) return RECIPES[name].from(level).map(([n, L]) => ({ name: n, level: L }));
     if (name === 'wspd') return [{ name: 'u', level }, { name: 'v', level }];
     if (name === 'mse')  return ['t', 'z', 'q'].map((n) => ({ name: n, level }));
     if (name === 'dls')  return [200, 850].flatMap((L) => [{ name: 'u', level: L }, { name: 'v', level: L }]);
@@ -282,11 +293,14 @@ export function fieldIngredients(name, level) {
 /** Raw tiles `name` needs that the manifest for `period` doesn't list — the
  *  energy-transport fields in a tree built before them, say — so the globe
  *  can say so instead of waiting forever. [] while the manifest loads, and
- *  for fields computed from pressure-level tiles. */
+ *  for the older fields computed from pressure-level tiles (wspd, mse …),
+ *  whose components every tree holds. */
 export function fieldTilesMissing(name, period = 'default') {
     const m = getManifest(period);
     if (!m) return [];
-    const need = SL_DERIVED[name]?.from || (FIELDS[name]?.derived ? [] : [name]);
+    const need = SL_DERIVED[name]?.from
+        || (RECIPES[name] ? [...new Set(fieldIngredients(name, 500).map((g) => g.name))] : null)
+        || (FIELDS[name]?.derived ? [] : [name]);
     const have = new Set();
     for (const g of Object.values(m.groups || {})) for (const k of Object.keys(g)) have.add(k);
     return need.filter((n) => !have.has(n));
@@ -295,6 +309,17 @@ export function fieldTilesMissing(name, period = 'default') {
 /** Fields that only make sense on isentropic surfaces. When user picks one of
  *  these, the vertical-coord toggle forces θ coordinates. */
 export function isThetaOnly(name) { return !!FIELDS[name]?.thetaOnly; }
+
+/** Pressure-level fields that aren't interpolated to isentropic surfaces
+ *  (the eddy statistics, θ itself …): the toggle stays on pressure. */
+export function isPressureOnly(name) { return !!FIELDS[name]?.pressureOnly; }
+
+/** Whether `name` exists at pressure `level` (hPa). Only the transient-eddy
+ *  fields lack one: their 6-hourly source has no 10 hPa. */
+export function fieldHasLevel(name, level) {
+    const lv = FIELDS[name]?.levels;
+    return !lv || lv.includes(level);
+}
 
 // ── lat/lon axes ─────────────────────────────────────────────────────────
 const LATS = new Float32Array(GRID.nlat);
@@ -505,22 +530,6 @@ function symmetricRange(vmin, vmax, meta) {
     return { vmin: -a, vmax: a };
 }
 
-// NaN-safe percentile bounds for the values array. Mirrors era5.js's clamp
-// (which runs at tile-load) — used here for derived fields whose values are
-// computed from cached tiles and so bypass the era5 path.
-function percentileBounds(values, lo, hi) {
-    const finite = [];
-    for (let i = 0; i < values.length; i++) {
-        const v = values[i];
-        if (Number.isFinite(v)) finite.push(v);
-    }
-    if (finite.length === 0) return [0, 1];
-    finite.sort((a, b) => a - b);
-    const idxLo = Math.max(0, Math.min(finite.length - 1, Math.floor(lo * (finite.length - 1))));
-    const idxHi = Math.max(0, Math.min(finite.length - 1, Math.floor(hi * (finite.length - 1))));
-    return [finite[idxLo], finite[idxHi]];
-}
-
 // Replace {vmin, vmax} on an entry with percentile-clamped bounds when meta
 // declares a clamp. Done once per cache insert so subsequent month-pools
 // see clamped per-month bounds.
@@ -554,6 +563,15 @@ export function getField(name, { month = 1, level = 500, coord = 'pressure', the
     const meta = (fieldMeta.thetaOnly && coord !== 'theta')
         ? { ...fieldMeta, derived: false }
         : fieldMeta;
+    if (meta.pressureOnly) coord = 'pressure';
+    if (meta.type === 'pl' && coord === 'pressure' && !fieldHasLevel(name, level)) {
+        // No tile will ever arrive for this level: an empty field, not a
+        // pending one, so a section or the globe doesn't wait for it.
+        return {
+            ...pendingField(), shape: [GRID.nlat, GRID.nlon], lats: LATS, lons: LONS,
+            ...meta, long_name: meta.name, isReal: true, noLevel: true, kind: 'mean', period, year,
+        };
+    }
 
     // Seasonal 3-month centered mean — short-circuit at the top so all the
     // per-month branching below (derived, isenMode, per-year, composites,
@@ -913,6 +931,7 @@ function computeDerived(name, month, level, coord, theta, year = null, refPeriod
         ? { period, year }
         : (refPeriod ? { period: refPeriod } : {});
     if (SL_DERIVED[name]) return computeSlDerived(name, month, srcSfx, period, year, yReq);
+    if (RECIPES[name]) return computeRecipe(name, month, level, srcSfx, period, year, yReq);
     if (name === 'wspd') {
         for (let m = 1; m <= 12; m++) {
             const k = `${coord}:${coord === 'theta' ? theta : level}:${m}:${srcSfx}`;
@@ -1061,6 +1080,53 @@ function computeDerived(name, month, level, coord, theta, year = null, refPeriod
         };
     }
     return null;
+}
+
+// Evaluated recipes (derived_fields.js). The tiles behind an entry never
+// change once cached, so entries stay valid; the oldest are dropped.
+const _recipeCache = new Map();
+const MAX_RECIPES = 240;
+
+/** A derived_fields.js recipe for `month` at `level`; the time slice as in
+ *  computeDerived. Null while an ingredient is still loading. */
+function computeRecipe(name, month, level, srcSfx, period, year, yReq) {
+    const meta = FIELDS[name];
+    const { from, f } = RECIPES[name];
+    const lev = meta.type === 'pl' ? level : null;
+    const parts = from(lev);
+    const prefix = `${name}:${lev}:`, suffix = `:${srcSfx}:${getActivePeriod()}`;
+    const evalMonth = (m, fetch) => {
+        // Request every ingredient before giving up on a missing one, so
+        // they load together.
+        const tiles = parts.map(([n, L]) => (fetch
+            ? requestEra5(n, { month: m, level: L, ...yReq })?.values
+            : cachedMonth(n, m, L, 'mean', period, year)));
+        if (tiles.some((t) => !t)) return null;
+        const values = f(tiles, lev);
+        const entry = { values, ...finiteRange(values) };
+        if (meta.displayRange) [entry.vmin, entry.vmax] = meta.displayRange;
+        else applyClampToEntry(entry, meta);
+        _recipeCache.set(prefix + m + suffix, entry);
+        while (_recipeCache.size > MAX_RECIPES) _recipeCache.delete(_recipeCache.keys().next().value);
+        return entry;
+    };
+    // Every month whose tiles are in, so the colour range is the year's and
+    // holds still while the months go by.
+    for (let m = 1; m <= 12; m++) if (!_recipeCache.has(prefix + m + suffix)) evalMonth(m, false);
+    const entry = _recipeCache.get(prefix + month + suffix) || evalMonth(month, true);
+    if (!entry) return null;
+    const agg = aggregateRangeByPrefixSuffix(_recipeCache, prefix, suffix) || entry;
+    return { values: entry.values, vmin: agg.vmin, vmax: agg.vmax, isReal: true };
+}
+
+function finiteRange(values) {
+    let vmin = Infinity, vmax = -Infinity;
+    for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+    }
+    return Number.isFinite(vmin) ? { vmin, vmax } : { vmin: 0, vmax: 1 };
 }
 
 const _slDerivedCache = new Map();   // `${name}:${month}:${srcSfx}:${activePeriod}` → entry

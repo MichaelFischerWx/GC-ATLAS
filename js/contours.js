@@ -1,36 +1,41 @@
 // GC-ATLAS — contour overlay.
-// Renders anti-aliased isolines on top of the shaded field by sampling a
-// Float32 DataTexture of the raw scalar and computing sub-pixel distance to
-// the nearest v = k*interval level in the fragment shader (fwidth()-based AA).
+// Renders anti-aliased isolines on top of the shaded field by interpolating
+// the raw grid values at every pixel (field_layer.js GRID_GLSL, the same
+// Catmull–Rom lookup as the shading, so lines and colours agree and curves
+// stay smooth when zoomed in) and computing the sub-pixel distance to the
+// nearest v = k*interval level (fwidth()-based AA).
 //
 // Two meshes, one per projection (sphere + plane), both bound to the same
 // material/texture. Toggle visibility via setVisible; push new values via
 // setData; change interval / emphasis level via setInterval.
 
 import * as THREE from 'three';
+import { BlendGrid, GRID_GLSL } from './field_layer.js';
 import { INK_DARK, INK_LIGHT, INK_LUM_LO, INK_LUM_HI } from './colormap.js';
 
 const SPHERE_R = 1.0015;  // lifted slightly above the shaded globe
 
 const VERT = /* glsl */`
-    varying vec2 vUv;
+    varying vec3 vPos;
     void main() {
-        vUv = uv;
+        vPos = position;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
     }
 `;
 
 // uEmphasis is the value to draw extra-bold (0 for divergent fields; NaN
 // disables emphasis). uEmphasisOn is a flag because WebGL2 doesn't have NaN
-// literals in a portable way. uUOffset matches the shaded texture's offset.x
-// so lon=0 lines up between the two layers.
+// literals in a portable way.
 const FRAG = /* glsl */`
     precision highp float;
+    precision highp int;
+    precision highp sampler2D;
     uniform sampler2D tScalar;
     uniform float uInterval;
     uniform float uEmphasis;
     uniform float uEmphasisOn;
-    uniform float uUOffset;
+    uniform vec2  uMapScale;
+    uniform float uMapLon;
     uniform vec3  uInk;
     uniform float uOpacity;
     // Local ink: when the shaded field's colour texture is bound, each
@@ -40,12 +45,17 @@ const FRAG = /* glsl */`
     uniform float uShadeOn;
     uniform vec3  uInkDark;
     uniform vec3  uInkLight;
-    varying vec2 vUv;
+    varying vec3 vPos;
+    ${GRID_GLSL}
 
     void main() {
-        vec2 uv = vec2(fract(vUv.x + uUOffset), vUv.y);
-        float v = texture2D(tScalar, uv).r;
-        if (!(v == v)) discard;  // skip NaN
+        #ifdef FLAT_MAP
+            vec2 g = gridCoord(radians(vPos.y * uMapScale.y), radians(vPos.x * uMapScale.x + uMapLon));
+        #else
+            vec2 g = gridCoord(normalize(vPos));
+        #endif
+        vec2 sv = gridValue(tScalar, g);
+        float v = sv.x;
 
         // Regular contours at multiples of uInterval.
         float s = v / uInterval;
@@ -63,10 +73,11 @@ const FRAG = /* glsl */`
         }
 
         float alpha = max(aa * uOpacity, emph * min(uOpacity * 1.6, 1.0));
-        if (alpha < 0.01) discard;
+        if (alpha < 0.01 || sv.y < 0.5) discard;     // nothing here, or missing data
         vec3 ink = uInk;
         if (uShadeOn > 0.5) {
-            vec3 bg = texture2D(tShade, uv).rgb;   // linear (sRGB texture)
+            // (texel centres sit on the grid points; linear light: sRGB texture)
+            vec3 bg = textureLod(tShade, vec2((g.x + 0.5) / 360.0, 1.0 - (g.y + 0.5) / 181.0), 0.0).rgb;
             float lum = dot(bg, vec3(0.2126, 0.7152, 0.0722));
             ink = mix(uInkLight, uInkDark, smoothstep(${INK_LUM_LO.toFixed(3)}, ${INK_LUM_HI.toFixed(3)}, lum));
         }
@@ -78,16 +89,7 @@ export class ContourField {
     constructor({ nlon, nlat, mapW, mapH }) {
         this.nlon = nlon;
         this.nlat = nlat;
-        this.data = new Float32Array(nlon * nlat);
-
-        // Float R-channel texture. WebGL2 (Three.js default) supports R32F.
-        this.texture = new THREE.DataTexture(
-            this.data, nlon, nlat, THREE.RedFormat, THREE.FloatType,
-        );
-        this.texture.minFilter = THREE.LinearFilter;
-        this.texture.magFilter = THREE.LinearFilter;
-        this.texture.wrapS = THREE.RepeatWrapping;
-        this.texture.needsUpdate = true;
+        this.grid = new BlendGrid();
 
         this.material = new THREE.ShaderMaterial({
             transparent: true,
@@ -95,11 +97,12 @@ export class ContourField {
             vertexShader: VERT,
             fragmentShader: FRAG,
             uniforms: {
-                tScalar:     { value: this.texture },
+                tScalar:     { value: this.grid.texture },
                 uInterval:   { value: 10.0 },
                 uEmphasis:   { value: 0.0 },
                 uEmphasisOn: { value: 0.0 },
-                uUOffset:    { value: 0.25 },
+                uMapScale:   { value: new THREE.Vector2(360 / mapW, 180 / mapH) },
+                uMapLon:     { value: 0 },
                 uInk:        { value: new THREE.Color(0x0a1712) },
                 uOpacity:    { value: 0.85 },
                 tShade:      { value: null },
@@ -109,25 +112,15 @@ export class ContourField {
             },
         });
 
-        // Sphere overlay — sphere material samples with uUOffset=0.25 (matches
-        // the shaded globe's texture.offset.x).
         const sphereGeom = new THREE.SphereGeometry(SPHERE_R, 192, 96);
         this.sphereMesh = new THREE.Mesh(sphereGeom, this.material);
         this.sphereMesh.renderOrder = 2;
 
-        // Plane overlay — no u-offset needed; uses its own material clone.
-        this.planeMaterial = this.material.clone();
-        this.planeMaterial.uniforms.tScalar     = this.material.uniforms.tScalar;
-        this.planeMaterial.uniforms.uInterval   = this.material.uniforms.uInterval;
-        this.planeMaterial.uniforms.uEmphasis   = this.material.uniforms.uEmphasis;
-        this.planeMaterial.uniforms.uEmphasisOn = this.material.uniforms.uEmphasisOn;
-        this.planeMaterial.uniforms.uInk        = this.material.uniforms.uInk;
-        this.planeMaterial.uniforms.uOpacity    = this.material.uniforms.uOpacity;
-        this.planeMaterial.uniforms.tShade      = this.material.uniforms.tShade;
-        this.planeMaterial.uniforms.uShadeOn    = this.material.uniforms.uShadeOn;
-        this.planeMaterial.uniforms.uInkDark    = this.material.uniforms.uInkDark;
-        this.planeMaterial.uniforms.uInkLight   = this.material.uniforms.uInkLight;
-        this.planeMaterial.uniforms.uUOffset    = { value: 0.0 };
+        // Plane overlay: the same uniforms, positions read as map coordinates.
+        this.planeMaterial = new THREE.ShaderMaterial({
+            transparent: true, depthWrite: false, defines: { FLAT_MAP: '' },
+            vertexShader: VERT, fragmentShader: FRAG, uniforms: this.material.uniforms,
+        });
 
         const planeGeom = new THREE.PlaneGeometry(mapW, mapH, nlon, nlat);
         this.planeMesh = new THREE.Mesh(planeGeom, this.planeMaterial);
@@ -135,20 +128,11 @@ export class ContourField {
         this.planeMesh.renderOrder = 2;
     }
 
-    setData(values) {
-        // values is a Float32Array over (nlat, nlon) in row-major, lat from 90
-        // down to -90. Our DataTexture expects v=0 at the bottom of the image
-        // (lat=-90 at v=0, lat=+90 at v=1), so we flip vertically.
-        const { nlon, nlat } = this;
-        const src = values;
-        const dst = this.data;
-        for (let j = 0; j < nlat; j++) {
-            const srcRow = j * nlon;
-            const dstRow = (nlat - 1 - j) * nlon;
-            for (let i = 0; i < nlon; i++) dst[dstRow + i] = src[srcRow + i];
-        }
-        this.texture.needsUpdate = true;
-    }
+    /** values: (nlat, nlon) row-major from 90°N, 180°W. `blend` as in
+     *  field_layer.js BlendGrid.set, so lines move with the shading. */
+    setData(values, blend) { this.grid.set(values, blend); }
+    step(now) { return this.grid.step(now); }
+    setMapLon(lon) { this.material.uniforms.uMapLon.value = lon; }
 
     setInterval(step)          { this.material.uniforms.uInterval.value = step; }
     setEmphasis(value, enable) {

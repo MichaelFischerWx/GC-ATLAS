@@ -6,15 +6,15 @@
 //             + sources
 //
 // Mass correction. Monthly-mean v and ω on pressure levels don't satisfy
-// continuity (ψ doesn't close at the ground: 35 × 10⁹ kg/s in January, −49
+// continuity (Ψ doesn't close at the ground: 35 × 10⁹ kg/s in January, −49
 // in July at 1000 hPa on the equator), and in flux form each mean term
 // carries [s] times the divergence of the mean mass flux. With h ≈ 3×10⁵
 // J/kg that is hundreds of W/m² in the column: poleward of 80°S the July
 // ∫dp/g total was −640 to +1340 W/m², single terms ±2900. So the mean
 // circulation is made to conserve mass: [v] plus the barotropic (vertically
 // uniform) wind that brings the net mass flux across the latitude circle to
-// zero (Trenberth 1991, 1997, here with a zero target, as a closed ψ), and
-// [ω] from continuity, integrated down from the top, as for ψ. Away from
+// zero (Trenberth 1991, 1997, here with a zero target, as a closed Ψ), and
+// [ω] from continuity, integrated down from the top, as for Ψ. Away from
 // the ground it is ERA5's circulation: at 500 hPa in January the two ω
 // differ by the imbalance only (2.8 vs 2.3 × 10⁻² Pa/s at 15°N, −3.2 vs −2.9
 // at 10°S). The two mean terms now add up to (a discretisation of) the

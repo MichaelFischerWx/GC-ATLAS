@@ -12,6 +12,8 @@
 
 import { FIELDS, LEVELS, THETA_LEVELS } from './data.js';
 import { COLORMAPS } from './colormap.js';
+import { FLOWS } from './flow.js';
+import { STRUCTURE_KEYS } from './structures.js';
 
 // Each entry: [stateKey, urlKey, serialize, deserialize]
 // `serialize(value)` returns a string or null (→ omit from URL).
@@ -151,6 +153,20 @@ const SPEC = [
     ['windMode',           'wm',
         v => v === 'particles' ? null : v,
         s => ['off','particles','barbs'].includes(s) ? s : undefined],
+
+    // What the particles follow (flow.js).
+    ['flow',               'fl',  v => v === 'wind' ? null : v, s => (s in FLOWS) ? s : undefined],
+    ['filledContours',     'fc',  v => v ? '1' : null, s => s === '1'],
+    ['showRelief',         'rel', v => v ? null : '0', s => s !== '0'],
+    ['showGround',         'gnd', v => v ? null : '0', s => s !== '0'],
+
+    // 3-D structure: which, isovalue, vertical exaggeration, field beneath.
+    ['vol',                'v3',  v => v || null, s => STRUCTURE_KEYS.includes(s) ? s : undefined],
+    ['volIso',             'v3i', v => v == null ? null : String(v),
+        s => { const n = Number(s); return Number.isFinite(n) && n > 0 ? n : undefined; }],
+    ['volExag',            'v3x', v => v === 60 ? null : String(v),
+        s => { const n = Number(s); return n >= 10 && n <= 120 ? n : undefined; }],
+    ['volShade',           'v3s', v => v ? '1' : null, s => s === '1'],
 
     // ── panels ─────────────────────────────────────────────────────
     ['showXSection',       'xs',  v => v ? '1' : null, s => s === '1'],

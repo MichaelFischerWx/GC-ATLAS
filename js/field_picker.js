@@ -230,15 +230,22 @@ export class FieldPicker {
         for (const o of this.opts) {
             const d = this.describe(o.value) || {};
             const name = norm(o.label);
-            const hay = `${name} ${norm(o.value)} ${norm(d.aka)} ${norm(o.group)} ${norm(d.units)}`;
+            const hay = `${name} ${norm(o.value)} ${norm(d.aka)} ${norm(d.topic)} ${norm(o.group)} ${norm(d.units)}`;
+            const hint = norm(d.hint);
             let score = 0, ok = true;
             for (const t of terms) {
-                if (!hay.includes(t)) { ok = false; break; }
+                if (!hay.includes(t)) {
+                    if (!hint.includes(t)) { ok = false; break; }
+                    score += 0.5;
+                    continue;
+                }
                 if (name.startsWith(t)) score += 4;
                 else if (new RegExp(`(^|[^a-z0-9])${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(name)) score += 3;
                 else if (norm(o.value) === t || ` ${norm(d.aka)} `.includes(` ${t} `)) score += 2;
                 else score += 1;
             }
+            // The whole phrase among its own search words beats scattered hits.
+            if (terms.length > 1 && norm(d.aka).includes(terms.join(' '))) score += 5;
             if (ok) scored.push({ o, score });
         }
         scored.sort((a, b) => b.score - a.score);

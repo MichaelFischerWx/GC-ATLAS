@@ -417,6 +417,8 @@ select optgroup option {
 
 /* ── Segmented controls (one look: sidebar, panels, Lorenz) ────────── */
 .wind-mode { margin-top: 12px; }
+#flow-row { margin-top: 10px; }
+#flow-row .field-help:empty { display: none; }
 .wind-mode-label {
     font-size: var(--fs-sm);
     font-weight: 500;
@@ -527,7 +529,7 @@ select optgroup option {
 #globe-mount canvas:active { cursor: grabbing; }
 
 /* Everything floating on the stage shares one surface */
-.colorbar, .xsection, .lorenz, .tips-panel, .tips-reopen, .view-toggle, .share-btn,
+.colorbar, .vol-card, .xsection, .lorenz, .tips-panel, .tips-reopen, .view-toggle, .share-btn,
 .globe-loading-card, .hover-tooltip, .compare-label, .compare-handle, .cb-cmap-pop {
     background: var(--panel-bg);
     border: 1px solid var(--panel-line);
@@ -536,6 +538,32 @@ select optgroup option {
     -webkit-backdrop-filter: blur(14px) saturate(1.2);
     color: var(--p-text);
 }
+
+/* ── 3-D structure card (bottom-left; above the colorbar if both show) ── */
+.vol-card {
+    position: absolute;
+    left: var(--gap); bottom: calc(var(--gap) + var(--vol-lift, 0px));
+    width: 300px;
+    padding: 12px 14px 10px;
+    border-radius: var(--r-lg);
+    z-index: 51;
+}
+.vol-card[hidden], .colorbar[hidden] { display: none; }
+.vol-title { display: block; margin-bottom: 6px; font-size: var(--fs-md); font-weight: 600; color: var(--p-text); }
+.vol-legend {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px;
+    margin: 10px 0 8px;
+    font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--p-text-2);
+}
+.vol-legend > span { display: inline-flex; align-items: center; gap: 6px; }
+.vol-swatch { width: 12px; height: 12px; border-radius: 3px; }
+.vol-ramp { flex: 1; min-width: 60px; height: 8px; border-radius: 4px; }
+.vol-row { display: flex; justify-content: space-between; margin: 8px 0 4px; font-size: var(--fs-sm); color: var(--p-text-2); }
+.vol-card .slider { display: block; width: 100%; margin: 0; }
+.vol-row span + span { font-family: var(--font-mono); color: var(--p-text); }
+.vol-card .check { margin-top: 10px; }
+.vol-note { margin: 8px 0 0; font-size: var(--fs-xs); line-height: 1.45; color: var(--p-text-2); }
+.vol-status { margin: 6px 0 0; font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--p-text-2); }
 
 /* ── Colorbar (floating bottom-left) ─────────────────────────────── */
 .colorbar {
@@ -1157,11 +1185,11 @@ select optgroup option {
 .view-toggle button.active { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .view-toggle button:hover:not(.active) { color: var(--p-text); background: var(--p-hover); }
 
-/* Save / Share sit to the left of the view toggle (3 × 62 px + chrome) */
+/* Save / Share sit to the left of the view toggle (4 × 62 px + chrome) */
 .share-toolbar {
     position: absolute;
     top: var(--gap);
-    right: calc(var(--gap) + 206px + 8px);
+    right: calc(var(--gap) + 270px + 8px);
     display: flex;
     gap: 8px;
     z-index: 55;
@@ -1509,6 +1537,8 @@ select optgroup option {
        canvas area, which starts under the 56-px top bar. */
     .share-toolbar { top: calc(var(--gap) + var(--toolbar-h) + 8px); right: var(--gap); }
     .colorbar { left: var(--gap); right: var(--gap); bottom: var(--gap); min-width: 0; max-width: none; }
+    .vol-card { right: var(--gap); width: auto; }
+    .vol-note { display: none; }
     /* Diagnostic panels are wider than the phone viewport — hide
        on mobile. The toggles in the sidebar still set state, but
        the visual panel won't render until the user resizes to a

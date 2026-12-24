@@ -3,6 +3,9 @@
 // pattern so callers can keep a synchronous API: they get synthetic data until
 // the real tile lands, then we fire an event and they re-render.
 
+import { percentileBounds } from './stats.js';
+import { decodeTile } from './tile_codec.js';
+
 const IS_LOCAL = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
 
 // Multi-period tile trees. The 'default' period is our 1991-2020 climatology
@@ -104,11 +107,19 @@ function tileMetaKey(meta, level, month, kind, period, year) {
 }
 
 /** Load the manifest for a period (default or a reference). Returns true if found. */
-export async function loadManifest(period = 'default') {
-    if (manifests.has(period) && manifests.get(period)) {
+export function loadManifest(period = 'default') {
+    if (manifests.get(period)) {
         if (period === 'default') manifest = manifests.get(period);
-        return true;
+        return Promise.resolve(true);
     }
+    // Callers that ask while it is on its way share the one request.
+    if (!manifestLoads.has(period)) {
+        manifestLoads.set(period, fetchManifest(period).finally(() => manifestLoads.delete(period)));
+    }
+    return manifestLoads.get(period);
+}
+const manifestLoads = new Map();
+async function fetchManifest(period) {
     try {
         const resp = await fetch(`${tileBaseFor(period)}/manifest.json`, { cache: 'no-cache' });
         if (!resp.ok) {
@@ -304,7 +315,9 @@ export function cachedMonth(name, month, level = null, kind = 'mean', period = '
     if (!r) return null;
     const useLevel = r.meta.levels ? level : null;
     const hit = cache.get(keyOf(name, month, useLevel, kind, eff, year));
-    return hit && hit !== 'pending' ? hit.values : null;
+    if (!hit || hit === 'pending') return null;
+    hit.used = performance.now();
+    return hit.values;
 }
 
 /**
@@ -317,6 +330,7 @@ export function requestField(name, { month, level, kind = 'mean', period = 'defa
     if (!r) return null;
     if (eff === 'per_year' && year != null && !perYearHasMonth(year, month, name)) return null;
     const useLevel = r.meta.levels ? level : null;
+    if (useLevel != null && !r.meta.levels.includes(useLevel)) return null;   // no such tile (transients at 10 hPa)
     const key = keyOf(name, month, useLevel, kind, eff, year);
     const hit = cache.get(key);
     if (hit && hit !== 'pending') {
@@ -327,7 +341,8 @@ export function requestField(name, { month, level, kind = 'mean', period = 'defa
         // kind, period, year) slice. Works for climatology (year=null)
         // AND single-year (year=YYYY) so the colorbar doesn't shift as
         // the user scrubs months within a fixed year.
-        const agg = aggregateStats(name, useLevel, kind, eff, year);
+        const agg = sliceRanges.get(sliceKey(name, useLevel, kind, eff, year));
+        hit.used = performance.now();
         return {
             values: hit.values,
             vmin: agg ? agg.vmin : hit.vmin,
@@ -372,7 +387,7 @@ function ensureTileMeta(group, name, meta, period) {
     return tileMetaLoads.get(key);
 }
 
-async function fetchTile(name, group, meta, month, level, kind = 'mean', period = 'default', year = null) {
+async function fetchTile(name, group, meta, month, level, kind = 'mean', period = 'default', year = null, background = false) {
     const key = keyOf(name, month, level, kind, period, year);
     cache.set(key, 'pending');
     const url = tilePathFor(meta, group, name, level, month, kind, period, year);
@@ -382,35 +397,21 @@ async function fetchTile(name, group, meta, month, level, kind = 'mean', period 
     tilesInBatch += 1;
     notifyProgress();
     try {
-        // Start the per-tile metadata load (a no-op with a fat manifest)
-        // alongside the tile itself.
-        const tilesMeta = meta.encoding === 'f16-gz' ? ensureTileMeta(group, name, meta, period) : null;
-        const resp = await fetch(url);
+        // Start the per-tile metadata load alongside the tile itself (a no-op
+        // with a fat manifest; packed tiles carry their own range).
+        if (meta.encoding === 'f16-gz' && !meta.packed) ensureTileMeta(group, name, meta, period);
+        // What is on screen comes first; other months can wait.
+        const resp = await fetch(url, { priority: background ? 'low' : 'high' });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         let values;
         if (meta.encoding === 'f16-gz') {
-            // Stream-decompress gzip → uint16 → dequantize to float32 using
-            // per-tile vmin/vmax recorded in meta.tiles by compress_tiles.py.
-            const decompressed = resp.body.pipeThrough(new DecompressionStream('gzip'));
-            const buf = await new Response(decompressed).arrayBuffer();
-            const nCells = meta.shape ? meta.shape[0] * meta.shape[1] : 0;
-            if (nCells && buf.byteLength === 4 * nCells) {
-                // A float32 payload: the 400 / 600 hPa tiles that
-                // add_pressure_levels.py gzipped before it encoded through
-                // compress_tiles.py, which have no per-tile metadata
-                // (compress_tiles.py --force re-encodes them).
-                values = new Float32Array(buf);
-            } else {
-                const u16 = new Uint16Array(buf);
+            const buf = await new Response(resp.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+            values = await decodeTile(buf, meta.shape[0] * meta.shape[1], async () => {
                 const tk = tileMetaKey(meta, level, month, kind, period, year);
-                const t = (await tilesMeta)?.[tk];
+                const t = (await ensureTileMeta(group, name, meta, period))?.[tk];
                 if (!t) throw new Error(`no per-tile metadata for ${tk}`);
-                const range = (t.vmax - t.vmin) / 65534;
-                values = new Float32Array(u16.length);
-                for (let i = 0; i < u16.length; i++) {
-                    values[i] = u16[i] === 0xFFFF ? NaN : t.vmin + u16[i] * range;
-                }
-            }
+                return t;
+            });
         } else {
             const buf = await resp.arrayBuffer();
             values = new Float32Array(buf);
@@ -437,7 +438,9 @@ async function fetchTile(name, group, meta, month, level, kind = 'mean', period 
                 if (v > vmax) vmax = v;
             }
         }
-        cache.set(key, { values, vmin, vmax });
+        cache.set(key, { values, vmin, vmax, used: performance.now() });
+        poolRange(name, level, kind, period, year, vmin, vmax);
+        evictStaleTiles();
         for (const fn of subscribers) fn({ name, month, level, period, year });
     } catch (err) {
         console.warn(`[era5] tile failed ${url}:`, err);
@@ -458,44 +461,30 @@ export function registerClamps(fields) {
     }
 }
 
-/** NaN-safe percentile bounds. Sorts a copy of finite values; returns
- *  [lo-percentile, hi-percentile]. lo, hi as fractions in [0, 1]. */
-function percentileBounds(values, lo, hi) {
-    const finite = [];
-    for (let i = 0; i < values.length; i++) {
-        const v = values[i];
-        if (Number.isFinite(v)) finite.push(v);
-    }
-    if (finite.length === 0) return [0, 1];
-    finite.sort((a, b) => a - b);
-    const idxLo = Math.max(0, Math.min(finite.length - 1, Math.floor(lo * (finite.length - 1))));
-    const idxHi = Math.max(0, Math.min(finite.length - 1, Math.floor(hi * (finite.length - 1))));
-    return [finite[idxLo], finite[idxHi]];
-}
-
 export function onFieldLoaded(fn) { subscribers.add(fn); return () => subscribers.delete(fn); }
 
-/** Aggregate vmin/vmax across every cached month at (name, level, kind,
- *  period, year). Restricting by year lets single-year mode pool stats
- *  across THAT year's months only — so the colorbar stops jumping as
- *  the user scrubs months within a fixed year. Climatology mode (year
- *  null) restricts to climatology entries (year token '_'), which also
- *  prevents per-year extremes from polluting the climo colorbar. */
-function aggregateStats(name, level, kind = 'mean', period = 'default', year = null) {
-    const prefix = level == null
-        ? `${period}|${name}|sl|`
-        : `${period}|${name}|${level}|`;
-    const yearToken = year != null ? String(year) : '_';
-    const suffix = `|${yearToken}|${kind}`;
-    let vmin = Infinity, vmax = -Infinity, any = false;
-    for (const [key, val] of cache.entries()) {
-        if (!val || typeof val !== 'object') continue;
-        if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
-        if (val.vmin < vmin) vmin = val.vmin;
-        if (val.vmax > vmax) vmax = val.vmax;
-        any = true;
+/** Range over every month loaded so far of one (name, level, kind, period,
+ *  year) slice, so the colour bar stays put while the user scrubs months.
+ *  A climatology slice (year null) never mixes with single years. */
+const sliceRanges = new Map();
+const sliceKey = (name, level, kind, period, year) => `${period}|${name}|${level ?? 'sl'}|${year ?? '_'}|${kind}`;
+function poolRange(name, level, kind, period, year, vmin, vmax) {
+    const key = sliceKey(name, level, kind, period, year), r = sliceRanges.get(key);
+    if (!r) sliceRanges.set(key, { vmin, vmax });
+    else { r.vmin = Math.min(r.vmin, vmin); r.vmax = Math.max(r.vmax, vmax); }
+}
+
+/** Past MAX_TILES (~650 MB), drop tiles nothing has read for a few minutes.
+ *  Recently read ones always stay, however many: a long composite needs all
+ *  of its tiles at once, and dropping any would fetch it again forever. */
+const MAX_TILES = 2500, STALE_MS = 180000;
+function evictStaleTiles() {
+    if (cache.size <= MAX_TILES) return;
+    const before = performance.now() - STALE_MS;
+    for (const [key, t] of cache) {
+        if (t !== 'pending' && t.used < before) cache.delete(key);
+        if (cache.size <= MAX_TILES * 0.8) break;
     }
-    return any ? { vmin, vmax } : null;
 }
 
 /** Kick off fetches for many months in parallel (for the "play" seasonal cycle). */
@@ -509,10 +498,11 @@ export function prefetchField(name, { level = null, months = [1,2,3,4,5,6,7,8,9,
     // so chasing a non-existent mean tile would 404-loop. Guard here.
     if (kind === 'mean' && r.meta.has_mean === false) return;
     const useLevel = r.meta.levels ? level : null;
+    if (useLevel != null && !r.meta.levels.includes(useLevel)) return;
     for (const m of months) {
         if (eff === 'per_year' && year != null && !perYearHasMonth(year, m, name)) continue;
         const key = keyOf(name, m, useLevel, kind, eff, year);
-        if (!cache.has(key)) fetchTile(name, r.group, r.meta, m, useLevel, kind, eff, year);
+        if (!cache.has(key)) fetchTile(name, r.group, r.meta, m, useLevel, kind, eff, year, true);
     }
 }
 
@@ -556,7 +546,7 @@ function applyUnitConversions(name, values) {
         // Eastward turbulent surface stress: monthly mean in N m⁻² s
         // (accumulated over a day). Divide by DAY to get instantaneous N m⁻².
         for (let i = 0; i < n; i++) values[i] /= DAY;
-    } else if (name === 'q') {
+    } else if (name === 'q' || name === 'vpqp' || name === 'wpqp') {
         // kg/kg → g/kg (typical surface tropics ≈ 18 g/kg, stratosphere ≈ 0)
         for (let i = 0; i < n; i++) values[i] *= 1000;
     } else if (name === 'd' || name === 'vo') {

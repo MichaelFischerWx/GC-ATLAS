@@ -60,4 +60,37 @@ export const FIELD_HINTS = {
     viman:  { hint: 'Meridional column mass flux.', aka: 'mass flux northward' },
     vimae:  { hint: 'Zonal column mass flux.', aka: 'mass flux eastward' },
     viwvd:  { hint: 'Moisture sources (E > P, +) and sinks (P > E, −).', aka: 'moisture flux divergence convergence E-P E−P' },
+    // Transient eddies
+    eke:    { hint: 'Where the weather is: the storm tracks at jet level.', aka: 'EKE transient eddy kinetic energy storm track' },
+    upvp:   { hint: 'Converges westerly momentum into the eddy-driven jet.', aka: "u'v' transient momentum flux" },
+    vptp:   { hint: 'Poleward heat carried by weather systems; peaks at 850 hPa in the storm tracks.', aka: "v'T' transient heat flux" },
+    vpqp:   { hint: 'Poleward moisture carried by weather systems.', aka: "v'q' transient moisture flux" },
+    vhp:    { hint: 'Transient energy flux c_pv′T′ + v′Φ′ + L_vv′q′.', aka: "v'h' MSE energy flux transient" },
+    wptp:   { hint: 'Warm air rising in weather systems: baroclinic conversion to eddy kinetic energy.', aka: "omega'T' vertical heat flux baroclinic conversion" },
+    upwp:   { hint: 'Vertical transport of westerly momentum by transients.', aka: "u'omega' vertical momentum flux" },
+    wpqp:   { hint: 'Moisture lifted out of the boundary layer by weather systems.', aka: "omega'q' vertical moisture flux" },
+    trms:   { hint: 'Sub-monthly temperature swings: largest over winter continents.', aka: "T' standard deviation variance temperature variability" },
+    zrms:   { hint: 'Sub-monthly height variability, blocking included.', aka: "z' standard deviation variance height variability" },
+    // Storm tracks
+    stz:    { hint: 'Pacific, Atlantic and Southern Ocean storm tracks (after Blackmon 1976).', aka: 'storm track band-pass Blackmon z500' },
+    stv:    { hint: 'Low-level storm tracks from the meridional wind.', aka: 'storm track band-pass v850' },
+    stvt:   { hint: 'Heat carried by synoptic systems alone.', aka: 'storm track band-pass heat flux' },
+    // Stationary eddies
+    ske:    { hint: 'Kinetic energy of the standing waves.', aka: 'SKE stationary eddy kinetic energy' },
+    uvs:    { hint: 'Momentum carried by the standing waves.', aka: 'u*v* stationary momentum flux' },
+    vts:    { hint: 'Heat carried by the standing waves: the Siberian and Canadian cold outflow.', aka: 'v*T* stationary heat flux' },
+    vqs:    { hint: 'Moisture carried by the standing waves: subtropical highs and monsoons.', aka: 'v*q* stationary moisture flux' },
+    uva:    { hint: 'Standing waves and weather systems together.', aka: 'total eddy momentum flux' },
+    vta:    { hint: 'Standing waves and weather systems together.', aka: 'total eddy heat flux' },
+    vqa:    { hint: 'Standing waves and weather systems together.', aka: 'total eddy moisture flux' },
+    // Thermodynamics, vorticity, waves
+    theta:  { hint: 'Potential temperature; surfaces of constant θ guide adiabatic flow.', aka: 'θ potential temperature isentropes' },
+    thetae: { hint: 'Moist entropy measure; its low-level maximum marks the convecting tropics.', aka: 'θe equivalent potential temperature moist entropy' },
+    avo:    { hint: 'ζ + f: near zero on the equatorward side of a strong subtropical jet or monsoon high.', aka: 'absolute vorticity' },
+    eady:   { hint: 'Baroclinic growth rate; its maxima sit at the storm-track entrances.', aka: 'Eady growth rate baroclinicity' },
+    ks:     { hint: 'Rossby waveguides and turning latitudes of the time-mean flow.', aka: 'Ks stationary wavenumber waveguide refractive index Hoskins Ambrizzi' },
+    // Surface budgets
+    pme:    { hint: 'Fresh water gained (+) or lost (−) at the surface.', aka: 'P-E P−E precipitation minus evaporation' },
+    evap:   { hint: 'Evaporation: warm currents and subtropical oceans.', aka: 'evaporation E' },
+    sfcnet: { hint: 'Heat into (+) or out of (−) the ocean and land.', aka: 'net surface heat flux ocean heat uptake Qnet' },
 };

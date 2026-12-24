@@ -1,6 +1,6 @@
 // GC-ATLAS — the time slice a diagnostic reads.
 //
-// The cross-section diagnostics (ψ, M, [u_g], N², EP flux, budgets) and the
+// The cross-section diagnostics (Ψ, M, [u_g], N², EP flux, budgets) and the
 // Lorenz panel compute from whatever the globe is showing: the active
 // climatology, one year, or a composite / custom range. A "source" names
 // that slice:

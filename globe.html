@@ -31,6 +31,19 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 
+    <!-- Before any module is asked for: older browsers ignore a later one. -->
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.163.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.163.0/examples/jsm/"
+        }
+    }
+    </script>
+    <link rel="modulepreload" href="https://unpkg.com/three@0.163.0/build/three.module.js" crossorigin>
+    <link rel="modulepreload" href="js/globe.js">
+    <link rel="preconnect" href="https://storage.googleapis.com" crossorigin>
+
     <link rel="stylesheet" href="css/atlas.css">
     <link rel="stylesheet" href="css/viewer.css">
 </head>
@@ -309,7 +322,8 @@
         <section class="control-group">
             <h4>Overlays</h4>
             <!-- Data overlays — change with what you're studying. -->
-            <label class="check"><input type="checkbox" id="toggle-contours"> Contours</label>
+            <label class="check"><input type="checkbox" id="toggle-filled"> Filled contours</label>
+            <label class="check"><input type="checkbox" id="toggle-contours"> Contour lines</label>
             <div id="contour-field-row" hidden>
                 <label class="field-label" for="contour-field-select">Overlay field</label>
                 <select id="contour-field-select" class="select-sm"
@@ -324,6 +338,11 @@
                     <button type="button" data-wind-mode="particles" class="active">Particles</button>
                     <button type="button" data-wind-mode="barbs">Barbs</button>
                 </div>
+                <div id="flow-row">
+                    <label class="field-label" for="flow-select">Particles follow</label>
+                    <select id="flow-select" class="select-sm"></select>
+                    <p class="field-help" id="flow-help"></p>
+                </div>
             </div>
             <!-- Map chrome — set-once-and-forget toggles tucked behind a
                  disclosure so the Overlays section keeps focus on the
@@ -334,6 +353,8 @@
                     <label class="check"><input type="checkbox" id="toggle-coastlines" checked> Coastlines</label>
                     <label class="check"><input type="checkbox" id="toggle-graticule" checked> Graticule</label>
                     <label class="check"><input type="checkbox" id="toggle-sun" checked> Sun &amp; day/night</label>
+                    <label class="check"><input type="checkbox" id="toggle-relief" checked> Terrain relief</label>
+                    <label class="check"><input type="checkbox" id="toggle-ground" checked> Hatch below-ground levels</label>
                 </div>
             </details>
         </section>
@@ -405,6 +426,7 @@
 
         <div class="view-toggle" role="group" aria-label="projection">
             <button id="view-globe" class="active" type="button">Globe</button>
+            <button id="view-3d" type="button" title="Jets, tropopause, waves and storm tracks as surfaces standing on the globe (D)">3-D</button>
             <button id="view-map" type="button">Map</button>
             <button id="view-orbit" type="button">Orbit</button>
         </div>
@@ -429,6 +451,19 @@
                 </svg>
                 <span id="share-link-label">Share link</span>
             </button>
+        </div>
+
+        <div class="vol-card" id="vol-card" hidden>
+            <label class="vol-title" for="vol-select">3-D structure</label>
+            <select id="vol-select" class="select-sm"></select>
+            <div class="vol-legend" id="vol-legend"></div>
+            <label class="vol-row" for="vol-iso"><span>Surface at</span><span id="vol-iso-value"></span></label>
+            <input id="vol-iso" class="slider" type="range">
+            <label class="vol-row" for="vol-exag"><span>Vertical stretch</span><span id="vol-exag-value"></span></label>
+            <input id="vol-exag" class="slider" type="range" min="10" max="120" step="5">
+            <label class="check check-sm"><input type="checkbox" id="vol-shade"> Keep the field on the globe</label>
+            <p class="vol-note" id="vol-note"></p>
+            <p class="vol-status" id="vol-status" role="status"></p>
         </div>
 
         <div class="colorbar" aria-hidden="true">
@@ -621,9 +656,9 @@ mountain  F_m = −[p_s ∂h/∂x] = −[p_s ∂h/∂λ] / (a cosφ)</pre>
             </div>
             <div class="lz-info" id="psi-info" hidden>
                 <p><b>Mean meridional mass streamfunction</b>, positive in the sense of the NH Hadley cell — rising near the equator, poleward aloft, sinking in the subtropics (clockwise as drawn, pressure increasing downward):</p>
-                <pre>ψ(φ, p) = (2π a cosφ / g) ∫₀ᵖ [βv] dp′</pre>
-                <p><b>Below ground.</b> ERA5 fills pressure levels under the surface with extrapolated values. [βv] sums v over the cells above the surface and divides by the whole circle (Boer 1982), so ψ is the mass flux through the part of the latitude circle that is open. The extrapolated winds had drawn a cell of their own around Antarctica: ψ = +45 (Jan) to +73 × 10⁹ kg s⁻¹ (Jul) at 72°S, 1000 hPa, as strong as the Ferrel cells. A level with less than a quarter of its circle above ground is hatched: 1000 hPa poleward of ~55°S (the circumpolar trough's surface pressure is below 1000 hPa all year) and the levels under the Antarctic plateau. The integral still counts their sliver of air.</p>
-                <p><b>Levels.</b> ψ is the trapezoid-rule integral of [βv] in pressure from 10 hPa down, on the 12 standard levels plus 400 and 600 hPa wherever the tree holds them: the 1991–2020 climatology, single years and composites. Here the extra levels matter. The Hadley outflow ends near 300 hPa and [v] is close to zero from 400 hPa down to the return flow, so one trapezoid across 300–500 hPa counts half of [v] at 300 hPa over the whole layer, and every level below carries the excess. On 12 levels the January maximum read 248 × 10⁹ kg s⁻¹ (July −279) and ψ was left at +36 (−49) at 1000 hPa on the equator; on 14 levels it is 229 (−258) and +13 (−25). Against the same integral on all 37 ERA5 levels (January and July of 1991, 1994 and 1997), 12 levels are 6–11 % high and 14 levels about 1 % high. ψ from [ω] on the 700 hPa surface alone, which needs no vertical integral, gives 223 (−250). The other climatology windows hold 12 levels and read about 9 % high; the footer says which the panel used, so don't compare ψ between a 14-level and a 12-level tree. On 37 levels ψ comes back to −1 (January) and −13 (July) at 1000 hPa on the equator: most of what the panel leaves at the ground is the coarse levels below 700 hPa, the rest the mass imbalance of monthly-mean winds.</p>
+                <pre>Ψ(φ, p) = (2π a cosφ / g) ∫₀ᵖ [βv] dp′</pre>
+                <p><b>Below ground.</b> ERA5 fills pressure levels under the surface with extrapolated values. [βv] sums v over the cells above the surface and divides by the whole circle (Boer 1982), so Ψ is the mass flux through the part of the latitude circle that is open. The extrapolated winds had drawn a cell of their own around Antarctica: Ψ = +45 (Jan) to +73 × 10⁹ kg s⁻¹ (Jul) at 72°S, 1000 hPa, as strong as the Ferrel cells. A level with less than a quarter of its circle above ground is hatched: 1000 hPa poleward of ~55°S (the circumpolar trough's surface pressure is below 1000 hPa all year) and the levels under the Antarctic plateau. The integral still counts their sliver of air.</p>
+                <p><b>Levels.</b> Ψ is the trapezoid-rule integral of [βv] in pressure from 10 hPa down, on the 12 standard levels plus 400 and 600 hPa wherever the tree holds them: the 1991–2020 climatology, single years and composites. Here the extra levels matter. The Hadley outflow ends near 300 hPa and [v] is close to zero from 400 hPa down to the return flow, so one trapezoid across 300–500 hPa counts half of [v] at 300 hPa over the whole layer, and every level below carries the excess. On 12 levels the January maximum read 248 × 10⁹ kg s⁻¹ (July −279) and Ψ was left at +36 (−49) at 1000 hPa on the equator; on 14 levels it is 229 (−258) and +13 (−25). Against the same integral on all 37 ERA5 levels (January and July of 1991, 1994 and 1997), 12 levels are 6–11 % high and 14 levels about 1 % high. Ψ from [ω] on the 700 hPa surface alone, which needs no vertical integral, gives 223 (−250). The other climatology windows hold 12 levels and read about 9 % high; the footer says which the panel used, so don't compare Ψ between a 14-level and a 12-level tree. On 37 levels Ψ comes back to −1 (January) and −13 (July) at 1000 hPa on the equator: most of what the panel leaves at the ground is the coarse levels below 700 hPa, the rest the mass imbalance of monthly-mean winds.</p>
                 <p style="color: var(--paper-dim); font-size: 0.74rem;">References: Peixoto &amp; Oort (1992) ch. 7; Boer (1982, <i>MWR</i>) for pressure levels below the surface.</p>
             </div>
             <div class="lz-info" id="ep-info" hidden>
@@ -645,7 +680,7 @@ F_p =  a cosφ f [v*θ*] / (∂θ/∂p)
           −(1/(a cosφ)) ∂([v*X*] cosφ)/∂φ − ∂([ω*X*])/∂p   stationary eddies
           + source</pre>
                 <p>In a steady month the implied source (−total) is E − P for q (the E and P lines) and the column's heating for h (LH + SH, plus net radiation where the tree has tsr). The column views compare ∫dp/g with those surface lines. Stationary eddies only: the transient fluxes are missing, most of the midlatitude eddy transport.</p>
-                <p><b>Mass correction.</b> Monthly-mean v and ω on these pressure levels don't close the mass budget (ψ is left at +13 × 10⁹ kg/s at 1000 hPa on the equator in January, −25 in July), and in flux form each mean term carries [X] times the divergence of the mean mass flux. With h ≈ 3 × 10⁵ J/kg that was hundreds of W/m² in the column: poleward of 80°S the July ∫dp/g total ran from −640 to +1340 W/m², single terms to ±2900. The mean circulation is now made to conserve mass, as Trenberth (1991, 1997) does for column transports: [v] plus the barotropic wind that takes the net mass flux across the latitude circle to zero, and [ω] from continuity, as for ψ. Away from the ground this is ERA5's circulation (the two [ω] differ by the imbalance only), and the two mean terms add up to the advective form, so their sum is meaningful level by level. The H total is now ±1–2 K/day, where it was ±8–10.</p>
+                <p><b>Mass correction.</b> Monthly-mean v and ω on these pressure levels don't close the mass budget (Ψ is left at +13 × 10⁹ kg/s at 1000 hPa on the equator in January, −25 in July), and in flux form each mean term carries [X] times the divergence of the mean mass flux. With h ≈ 3 × 10⁵ J/kg that was hundreds of W/m² in the column: poleward of 80°S the July ∫dp/g total ran from −640 to +1340 W/m², single terms to ±2900. The mean circulation is now made to conserve mass, as Trenberth (1991, 1997) does for column transports: [v] plus the barotropic wind that takes the net mass flux across the latitude circle to zero, and [ω] from continuity, as for Ψ. Away from the ground this is ERA5's circulation (the two [ω] differ by the imbalance only), and the two mean terms add up to the advective form, so their sum is meaningful level by level. The H total is now ±1–2 K/day, where it was ±8–10.</p>
                 <p><b>Column views.</b> The terms are fluxes between air layers (each level stands for the layer between the midpoints to its neighbours, down to the surface in each column; [·] is the mass-weighted mean over the layer's air), so ∫dp/g of the meridional terms is exactly the convergence of the mean-circulation and stationary-eddy transports of the Meridional transport panel, and the vertical terms integrate to zero (the all-terms column plots leave them out). One difference: that panel lets its MMC carry the net vapour flux (Trenberth 1997); here the net mass flux is zero. The energy a net mass flux carries depends on the zero of the energy scale and is balanced only by the enthalpy of the water crossing the surface, which LH + SH + radiation leave out, so with the zero target the totals compare with those lines directly. The two MMC convergences differ by ≈ Ē (E − P): up to ~15 W/m² in the deep tropics, ≤ 6 W/m² poleward of 30°.</p>
                 <p><b>Vertical derivatives.</b> The vertical terms are differences of the fluxes through the layer interfaces, half-way between the levels in p. Placing the interface values in ln p made no difference against the same budget computed on all 37 ERA5 levels (1991–2020); more levels did. The 1991–2020 climatology also holds 400 and 600 hPa, and the panel uses them there. In January the 2-D total's rms error at 300 hPa falls from 0.050 to 0.014 g kg⁻¹ day⁻¹ (Q) and from 0.14 to 0.08 K day⁻¹ (H). The Q column total's error falls from 0.11 to 0.05 mm day⁻¹ (July: 0.14 to 0.05); the H column total's changes little (5–6 W/m² rms). Single years, composites and the other climatologies have 12 levels. The Meridional transport panel uses the same levels, so the identity with its transports holds either way.</p>
                 <p><b>Check.</b> With the transient fluxes of 6-hourly ERA5 for 2000 added (WeatherBench2, not yet in the atlas), mean + stationary + transient convergence balances −(LH + SH + radiation) and the storage over the polar night to 16 W/m² rms in July (Antarctica; 512 before the correction) and 19 W/m² in January (Arctic; 113 before). The stationary terms supply 41 % and 7 % of it, the transients most of the rest.</p>
@@ -654,7 +689,7 @@ F_p =  a cosφ f [v*θ*] / (∂θ/∂p)
                 <p style="color: var(--paper-dim); font-size: 0.74rem;">References: Peixoto &amp; Oort (1992) ch. 12–13; Trenberth (1991, 1997, <i>J. Climate</i>); Boer (1982, <i>MWR</i>) for pressure levels below the surface.</p>
             </div>
             <div class="lz-info" id="field-info" hidden>
-                <p><b>Below ground.</b> ERA5 fills pressure levels under the surface with extrapolated values (a third of the 1000 hPa surface in January: Antarctica, Greenland, the high plateaus, the circumpolar trough). Field sections leave them out, like ψ, the EP flux and the budgets (Boer 1982).</p>
+                <p><b>Below ground.</b> ERA5 fills pressure levels under the surface with extrapolated values (a third of the 1000 hPa surface in January: Antarctica, Greenland, the high plateaus, the circumpolar trough). Field sections leave them out, like Ψ, the EP flux and the budgets (Boer 1982).</p>
                 <p><b>Zonal mean</b> = mean over the air: each level averages the columns whose surface lies below it, and a level with less than a quarter of its latitude circle above ground is hatched (1000 hPa poleward of ~55°S, the levels under the Antarctic plateau). Near the ground those columns differ from level to level, mostly ocean at 1000 hPa. January, 50°N, 1000 hPa: [T] 273.6 K over the air, 269.6 K with the extrapolations; [u] 3.0 against 1.7 m s⁻¹. July, 45–50°N: [T] 289.0–285.1 K against 293.7–290.8 K. The extrapolated ω (+0.12 Pa s⁻¹ in January, +0.22 in July at 1000 hPa, 85°S) no longer sets the colour range.</p>
                 <p><b>Arc sections</b> hatch everything below the surface pressure along the arc and outline the terrain. Between the lowest level above the ground and the surface the shading interpolates toward ERA5's extrapolated value at the next level down. The colour range comes from the levels above ground: July T along 90°E across Tibet now peaks at 301 K, not 310 K.</p>
                 <p>In θ coordinates the isentropes come from the same temperatures and end at the hatching.</p>
@@ -684,15 +719,15 @@ F_p =  a cosφ f [v*θ*] / (∂θ/∂p)
                 <label class="xs-diag-label" for="xs-diag-select">Variable</label>
                 <select id="xs-diag-select">
                     <option value="field">Field section</option>
-                    <option value="psi">ψ — Mass streamfunction</option>
-                    <option value="M">M — Angular momentum</option>
-                    <option value="ug">[u_g] — Geostrophic wind</option>
-                    <option value="N2">N² — Brunt–Väisälä (stability)</option>
-                    <option value="epflux">EP flux (stationary eddy)</option>
-                    <option value="mbudget">Angular momentum budget</option>
-                    <option value="qbudget">Moisture budget</option>
+                    <option value="ug">[u_g] · Geostrophic wind</option>
+                    <option value="N2">N² · Static stability</option>
+                    <option value="psi">Ψ · Mass streamfunction</option>
+                    <option value="transport">Meridional energy transport (PW)</option>
                     <option value="hbudget">Energy budget (MSE)</option>
-                    <option value="transport">Meridional transport (PW)</option>
+                    <option value="M">M · Angular momentum</option>
+                    <option value="mbudget">Angular momentum budget</option>
+                    <option value="epflux">EP flux (stationary eddies)</option>
+                    <option value="qbudget">Moisture budget</option>
                 </select>
                 <label class="xs-anom" id="xs-anom-row" hidden
                        title="Show the selected year / composite minus the active climatology">
@@ -781,7 +816,7 @@ transient  = atmosphere − MMC − stationary      (s = c_pT + gz + L_v q)</pre
                 <button class="xs-reset" id="xs-reset-mid" type="button" hidden
                         title="Unpin the midpoint and revert the arc to a straight great-circle / linear path">Unpin midpoint</button>
                 <button class="xs-reset" id="xs-strat" type="button" hidden aria-pressed="false"
-                        title="ψ and the budgets open on 1000–100 hPa; show the levels above">Show stratosphere</button>
+                        title="Ψ and the budgets open on 1000–100 hPa; show the levels above">Show stratosphere</button>
                 <button class="xs-reset" id="xs-reset" type="button" hidden>Reset to zonal mean</button>
             </div>
         </div>
@@ -892,14 +927,6 @@ transient  = atmosphere − MMC − stationary      (s = c_pT + gz + L_v q)</pre
     </div>
 </div>
 
-<script type="importmap">
-{
-    "imports": {
-        "three": "https://unpkg.com/three@0.163.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.163.0/examples/jsm/"
-    }
-}
-</script>
 <script type="module" src="js/globe.js"></script>
 
 </body>

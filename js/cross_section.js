@@ -151,7 +151,7 @@ function sliceOf(f) {
 
 /** Sample the cross-section heatmap data at fractional panel coordinates. Used
  *  by the hover tooltip — keeps the inverse mapping in one place. */
-/** The part of a zonal pressure section above `pTop` left out: ψ and the
+/** The part of a zonal pressure section above `pTop` left out: Ψ and the
  *  budgets open on the troposphere, EP flux starts below the 10 hPa row it
  *  can't compute. A shallow copy with the levels, values, masks and arrows
  *  trimmed, so drawing and hover read the same grid. */
@@ -642,7 +642,7 @@ function paintContours(data, grid, iw, ih, interval, zeroBold, dpr) {
                 if ((grid[j] < 0) !== (v < 0)) flips = true;
                 nbMax = Math.max(nbMax, Math.abs(grid[j]));
             }
-            // A zero crossing where the field is negligible (ψ in the
+            // A zero crossing where the field is negligible (Ψ in the
             // stratosphere) is noise, not a contour.
             if (Math.round(v / interval) === 0 && nbMax < 0.15 * interval) continue;
             let a = 0;

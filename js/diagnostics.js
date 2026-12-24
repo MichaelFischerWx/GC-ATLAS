@@ -1,24 +1,24 @@
 // GC-ATLAS — derived diagnostics for the cross-section panel.
 //
-// First entry: mass streamfunction ψ(φ, p).
+// First entry: mass streamfunction Ψ(φ, p).
 //
-//   ψ(φ, p) = (2π a cos φ / g) · ∫₀ᵖ [v](p') dp'
+//   Ψ(φ, p) = (2π a cos φ / g) · ∫₀ᵖ [v](p') dp'
 //
 // where [v] is the zonal mean meridional wind at pressure p' and the
 // integral runs from the top of the atmosphere down to p. Sign convention:
-// ψ > 0 for the NH Hadley cell (rising at the equator, sinking at the
+// Ψ > 0 for the NH Hadley cell (rising at the equator, sinking at the
 // subtropics, upper-level poleward flow, lower-level equatorward return):
 // clockwise on the panel as drawn, north to the right and pressure
 // increasing downward.
 //
 // Output values in 10⁹ kg s⁻¹ for display.
 //
-// Below ground (air_mask.js), [v] carries only the air: ψ integrates [βv], v
+// Below ground (air_mask.js), [v] carries only the air: Ψ integrates [βv], v
 // summed over the cells above the surface ÷ the whole circle (Boer 1982), so
-// ψ is the mass flux through the part of the circle that is open. ERA5's
-// below-ground winds had drawn a cell of their own around Antarctica, ψ =
+// Ψ is the mass flux through the part of the circle that is open. ERA5's
+// below-ground winds had drawn a cell of their own around Antarctica, Ψ =
 // +45 (Jan) to +73 ×10⁹ kg s⁻¹ (Jul) at 72°S, 1000 hPa — as strong as the
-// Ferrel cells, and July's maximum of ψ. Levels with less than a quarter of
+// Ferrel cells, and July's maximum of Ψ. Levels with less than a quarter of
 // the circle above ground are blank.
 //
 // M, [u_g] and N² average over the air the same way. [u_g] and N² are
@@ -38,15 +38,15 @@ import { airZonalMean, groundCells, columnStability, thetaTiles } from './air_ma
  *  tree has them (diag_source.js sourceLevels), and the surface pressure. */
 export const N2_INGREDIENTS = { pl: ['t'], sl: ['sp'], extraLevels: true };
 
-/** Tiles the ψ panel reads: v on LEVELS, plus 400 and 600 hPa where the tree
- *  has them, and the surface pressure. ψ is an integral of [v] in p, and
+/** Tiles the Ψ panel reads: v on LEVELS, plus 400 and 600 hPa where the tree
+ *  has them, and the surface pressure. Ψ is an integral of [v] in p, and
  *  between 300 and 500 hPa [v] is far from linear: the outflow ends near
  *  300 hPa and [v] is about zero from 400 hPa down to the return flow. One
  *  trapezoid across 300–500 hPa counts half of [v](300) over the whole layer
  *  (January, 9°N: +0.93 m/s at 300, −0.09 at 400, +0.19 at 500 hPa), and
  *  every level below carries the excess: the January maximum read 248 × 10⁹
- *  kg/s on 12 levels against 229 on 14, and ψ was left at +36 at 1000 hPa on
- *  the equator (+13 on 14 levels; July −279 → −258 and −49 → −25). ψ from
+ *  kg/s on 12 levels against 229 on 14, and Ψ was left at +36 at 1000 hPa on
+ *  the equator (+13 on 14 levels; July −279 → −258 and −49 → −25). Ψ from
  *  [ω] on the 700 hPa surface alone, which needs no vertical quadrature,
  *  gives 223 and −250. Against all 37 ERA5 levels (January and July of
  *  1991, 1994, 1997) 12 levels are 6–11 % high, 14 levels about 1 %. */
@@ -63,13 +63,13 @@ const M_UNIT   = 1e9;            // 10⁹ m²/s
 const N2_UNIT  = 1e-4;           // 10⁻⁴ s⁻²  (tropospheric N² ≈ 1, stratosphere ≈ 4)
 
 /**
- * Compute the monthly-mean mass streamfunction ψ(lat, p). Requires v tiles
+ * Compute the monthly-mean mass streamfunction Ψ(lat, p). Requires v tiles
  * at all pressure levels for the given month; returns null if any are
  * missing (caller should prefetch and retry on the next fire). Every
  * diagnostic here reads its tiles from `source` (see diag_source.js:
  * null = active climatology, { year }, or { years } composite).
- * `anomaly: true` with a year / composite source returns ψ(source) −
- * ψ(active climatology).
+ * `anomaly: true` with a year / composite source returns Ψ(source) −
+ * Ψ(active climatology).
  */
 export function computeMassStreamfunction(month, { seasonal = false, source = null, anomaly = false } = {}) {
     const isAnomaly = anomaly && source != null;
@@ -102,14 +102,14 @@ export function computeMassStreamfunction(month, { seasonal = false, source = nu
         vmax:  absMax,
         levels: P.slice(),
         ground,
-        name: isAnomaly ? 'Mass streamfunction anomaly ψ′' : 'Mass streamfunction ψ',
+        name: isAnomaly ? 'Mass streamfunction anomaly Ψ′' : 'Mass streamfunction Ψ',
         units: '10⁹ kg s⁻¹',
         isSymmetric: true,
         isDiagnostic: true,
     };
 }
 
-/** ψ(k, lat) in 10⁹ kg s⁻¹ on the levels `P` (hPa) for one time slice,
+/** Ψ(k, lat) in 10⁹ kg s⁻¹ on the levels `P` (hPa) for one time slice,
  *  with the cells that are blank as ground (air_mask.js groundCells), or
  *  null while tiles load. */
 function psiValues(month, seasonal, source, P) {
@@ -140,7 +140,7 @@ function psiValues(month, seasonal, source, P) {
     const ground = groundCells(SP, P);
 
     // Integrate from TOA (k=0, small p) downward with the trapezoidal rule.
-    // dp is in Pa so ψ comes out in kg/s. Ground cells keep integrating
+    // dp is in Pa so Ψ comes out in kg/s. Ground cells keep integrating
     // (their sliver of air counts) but show blank.
     const psi = new Float32Array(nlev * nlat);
     for (let i = 0; i < nlat; i++) {

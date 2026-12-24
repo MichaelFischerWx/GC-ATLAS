@@ -8,13 +8,21 @@ import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { fillRGBA, fillColorbar, COLORMAPS, meanLuminance,
-         INK_DARK, INK_LIGHT, SRGB_TO_LINEAR, inkWeight } from './colormap.js';
-import { getField, FIELDS, LEVELS, THETA_LEVELS, MONTHS, GRID, invalidateIsentropicCache, isThetaOnly, customRangeYears, fieldHasStdTiles, expectedTilesForView, hasCachedIngredients, slDerivedIngredients, fieldIngredients, fieldTilesMissing } from './data.js';
+         SRGB_TO_LINEAR, inkWeight } from './colormap.js';
+import { getField, FIELDS, LEVELS, THETA_LEVELS, MONTHS, GRID, invalidateIsentropicCache, isThetaOnly, customRangeYears, fieldHasStdTiles, expectedTilesForView, hasCachedIngredients, slDerivedIngredients, fieldIngredients, fieldTilesMissing, isPressureOnly, fieldHasLevel } from './data.js';
+import { FLOWS, flowParts, flowGrids } from './flow.js';
+import { VolumeLayer } from './volume.js';
+import { STRUCTURES, isoPair } from './structures.js';
 import { loadIndices, getIndex, eventYears, compositeLabel, lastIndexMonth } from './indices.js';
 import { ParticleField } from './particles.js';
 import { BarbField } from './barbs.js';
 import { ContourField } from './contours.js';
 import { ContourLabels } from './contour_labels.js';
+import { FieldLayer, gridTexture, packGrid } from './field_layer.js';
+import { loadRelief } from './relief.js';
+import { makeAtmosphere } from './atmosphere.js';
+import { GpuParticles } from './gpu_particles.js';
+import { Coastlines } from './coastlines.js';
 import { SunLight } from './sun.js';
 import { OrbitScene, ORBIT_RADIUS } from './orbit.js';
 import { computeZonalMean, computeArcCrossSection, renderCrossSection, samplePanel, sampleSeries, niceTicks, cropSectionTop } from './cross_section.js';
@@ -34,11 +42,23 @@ import { ParcelField } from './parcels.js';
 import { GifExporter, downloadBlob } from './gif_export.js';
 import { FieldPicker } from './field_picker.js';
 import { FIELD_HINTS } from './field_hints.js';
+import { FIELD_GROUPS, PANELS } from './field_groups.js';
 import { encodeStateToHash, decodeHashToPatch, writeHashDebounced } from './url_state.js';
 import { computeSeries as tsComputeSeries, renderSeries as tsRenderSeries, hoverLookup as tsHoverLookup, bboxLabel as tsBboxLabel, seriesToCSV as tsSeriesToCSV, MONTH_NAMES as TS_MONTH_NAMES } from './timeseries.js';
 import { CLIMO_WINDOWS, bestClimoFor, groupEventsByClimo } from './climo_windows.js';
 
 const PLAY_INTERVAL_MS = 900;
+// How long the picture takes to move from one field to the next of the same
+// kind (a new month, level or year). In an animation it fills most of the
+// step, so the months flow into each other.
+const BLEND_MS = 320;
+const BLEND_PLAY_MS = 780;
+// Pressure-level fields are hatched where the level is underground. Nothing
+// above this level reaches the ground anywhere (Tibet, ~510 hPa).
+const GROUND_LEVEL_MIN = 500;
+const PARTICLE_RADIUS = 1.006;      // gpu_particles.js RADIUS
+const REDUCED_MOTION = typeof matchMedia === 'function'
+    && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // Most tiles an annual mean of a composite / custom range may read
 // (12 months × years × tiles per year-month): ~390 MB decoded, ~120 MB over
@@ -59,7 +79,7 @@ const AXIAL_TILT = 23.4 * Math.PI / 180;
 // Default globe viewpoint: over the western North Pacific, so the opening
 // frame (January 200 hPa |V|) has the East Asian jet core off Japan, the
 // strongest climatological jet on Earth, running across Asia and the Pacific.
-const DEFAULT_VIEW = { lat: 32, lon: 150, distance: 3.35 };
+const DEFAULT_VIEW = { lat: 32, lon: 150, distance: 3.95 };
 
 // Equirectangular map dimensions (width 4, height 2 → lon spans [-2, 2], lat spans [-1, 1]).
 const MAP_W = 4;
@@ -115,6 +135,15 @@ function splitAtSeam(pts, maxJump) {
     return out;
 }
 
+const CAMERA_FOV = 32;
+
+/** DEFAULT_VIEW, far enough back that the whole disk and its glow fit the
+ *  window's narrower side. */
+function defaultView(aspect) {
+    const half = Math.atan(Math.tan(CAMERA_FOV * Math.PI / 360) * Math.min(1, aspect));
+    return { ...DEFAULT_VIEW, distance: Math.max(DEFAULT_VIEW.distance, 1 / Math.sin(half * 0.91)) };
+}
+
 function cameraFromView({ lat, lon, distance }, tilt = 0) {
     const phi = lat * Math.PI / 180;
     const lam = lon * Math.PI / 180;
@@ -132,6 +161,7 @@ class GlobeApp {
     listeners = {};
 
     constructor(mount) {
+        loadManifest();      // on its way while the scene is built
         this.mount = mount;
         this.state = {
             // Opening view: the January 200 hPa jet streams, shaded |V| with
@@ -152,7 +182,15 @@ class GlobeApp {
             // string = field id of an independent overlay field
             contourField: null,
             showSun: true,
+            showRelief: true,        // terrain hillshade under the shading
+            showGround: true,        // hatch pressure-level fields below the surface
+            filledContours: false,   // one colour per contour interval
             windMode: 'particles',   // 'off' | 'particles' | 'barbs'
+            flow: 'wind',            // what the particles follow (flow.js FLOWS)
+            vol: null,               // 3-D view: a volume.js STRUCTURES key, or null
+            volIso: null,            // its isovalue; null = the structure's own
+            volExag: 60,             // vertical exaggeration
+            volShade: false,         // keep the field shaded on the globe beneath
             decompose: 'total',      // 'total' | 'zonal' | 'eddy' | 'anomaly'
             kind: 'mean',            // 'mean' (climatology) | 'std' (inter-annual ±1σ)
             // 3-month centered seasonal mean anchored on state.month.
@@ -194,8 +232,8 @@ class GlobeApp {
             lorenzRef: 'lorenz',     // 'lorenz' (sorted) | 'simple' (area-mean)
             xsArc: null,             // { start:{lat,lon}, end:{lat,lon} } or null for zonal-mean
             xsDiag: 'field',         // 'field' | 'psi' | 'M' | 'N2' | 'epflux' | 'mbudget'
-            xsStrat: false,          // ψ / M, Q, H budgets: show the stratosphere (else 1000–100 hPa)
-            // ψ / EP-flux panel shows (selection − active climatology) while
+            xsStrat: false,          // Ψ / M, Q, H budgets: show the stratosphere (else 1000–100 hPa)
+            // Ψ / EP-flux panel shows (selection − active climatology) while
             // the globe shows a single year or a composite.
             xsAnom: false,
             mbTerm: 'total',         // 'total' | 'meanY' | 'meanP' | 'eddyY' | 'eddyP' | 'torque'
@@ -221,6 +259,7 @@ class GlobeApp {
             ? urlPatch.viewMode : null;
         delete urlPatch.viewMode;
         if (Object.keys(urlPatch).length) Object.assign(this.state, urlPatch);
+        if (isPressureOnly(this.state.field)) this.state.vCoord = 'pressure';
 
         this.initScene();
         this.initGlobe();
@@ -230,10 +269,6 @@ class GlobeApp {
         this.bindUI();
         if (pendingView) {
             this.setViewMode(pendingView);
-            // _syncUIFromState ran inside bindUI() with state.viewMode still
-            // 'globe', so re-highlight the correct view-toggle button.
-            document.querySelectorAll('.view-toggle button').forEach(b =>
-                b.classList.toggle('active', b.id === `view-${pendingView}`));
         }
         // URL-restored state side-effects that need an explicit kick (the
         // bulk Object.assign above doesn't go through setState, so none of
@@ -259,6 +294,7 @@ class GlobeApp {
             }
         }
         this.updateField();
+        this.updateVolume();
         this.animate();
         this.bootstrapEra5();
 
@@ -347,7 +383,7 @@ class GlobeApp {
         // Per-year manifest is needed whenever the displayed state pulls
         // from a per-year tile: single-year view, custom-range composite,
         // composite builder, OR a compareYear-based swipe target.
-        const needsPerYear = s.year != null || !!s.customRange
+        const needsPerYear = () => s.year != null || !!s.customRange
                           || (s.compareMode && s.compareYear != null);
         const refPeriod = s.referencePeriod;
         const needsRefPeriod = refPeriod && refPeriod !== 'default' && refPeriod !== '1991-2020';
@@ -373,16 +409,25 @@ class GlobeApp {
                 .then((ok) => { if (ok) this.updateField(); })
                 .catch((err) => console.warn(`[era5] reference period ${refPeriod} manifest load failed:`, err));
         }
-        // Always load per-year manifest in the background so the Year
-        // slider can populate. When a URL preselects a year or range, also
-        // refresh updateField once it lands so the tile fetch kicks off.
-        loadManifest('per_year')
+        // Always load the per-year manifest so the Year slider can populate.
+        // It is large, so unless the link needs it, it waits until the first
+        // map is up, or until a year or composite is chosen (setState calls
+        // _loadPerYearNow). If one is on screen when it lands, updateField
+        // runs again so the tile fetch kicks off.
+        const firstMap = needsPerYear() ? Promise.resolve() : Promise.race([
+            new Promise((done) => { this._loadPerYearNow = done; }),
+            new Promise((done) => {
+                this.on('field-updated', ({ field }) => { if (field.isReal) done(); });
+                setTimeout(done, 5000);
+            }).then(() => new Promise((done) => (window.requestIdleCallback || setTimeout)(done, { timeout: 800 }))),
+        ]);
+        firstMap.then(() => loadManifest('per_year'))
             .then((ok) => {
                 if (!ok) return;
                 this.populateYearSelect();
                 this._syncAnnualUI();   // the year's published months are known now
                 this._refreshSeasonalLabel();   // … and the months its season averages
-                if (needsPerYear) {
+                if (needsPerYear()) {
                     this.updateField();
                     // Panels drawn before this manifest landed couldn't
                     // request their per-year tiles yet.
@@ -433,7 +478,18 @@ class GlobeApp {
                  (s.field === 'wspd' && (name === 'u' || name === 'v')) ||
                  (s.field === 'pv'   && name === 'pv') ||
                  (s.field === 'mse'  && (name === 'z' || name === 'q')));
-            const feedsCurrentField =
+            // Any level of the 3-D structure's stack.
+            if (s.vol && s.viewMode === 'globe' && this._diagMonthMatches(month)
+                && [STRUCTURES[s.vol].field, STRUCTURES[s.vol].also].some((f) => f && fieldIngredients(f, level ?? 500).some((g) => g.name === name))) {
+                this._queueRefresh('vol');
+            }
+            // Surface pressure hatches the levels that are underground.
+            if (name === 'sp') { this._updateGroundMask(); this.wake(); }
+            // A recipe (derived_fields.js) names its own tiles and levels.
+            const recipe = !!FIELDS[s.field]?.recipe;
+            const feedsRecipe = recipe && fieldIngredients(s.field, s.level)
+                .some((g) => g.name === name && (g.level == null || g.level === level));
+            const feedsCurrentField = feedsRecipe ||
                 (name === s.field) ||
                 (s.field === 'wspd' && (name === 'u' || name === 'v')) ||
                 (s.field === 'pv'   && (name === 't' || name === 'pv')) ||
@@ -447,7 +503,7 @@ class GlobeApp {
             // the cache. DLS reads u / v at fixed 200 + 850 hPa regardless
             // of the dropdown level, so its ingredient tiles match too.
             const needsLevelMatch = !(
-                isenNeedsName ||
+                isenNeedsName || feedsRecipe ||
                 (s.field === 'pv' && (name === 't' || name === 'pv')) ||
                 (s.field === 'dls' && (name === 'u' || name === 'v'))
             );
@@ -467,7 +523,8 @@ class GlobeApp {
             // single-level field; T too on θ surfaces) whatever the time
             // slice, so let it retry before the branch below returns.
             if (name === 'u' || name === 'v' || name === 'u10' || name === 'v10' ||
-                (isenActive && name === 't')) this._invalidateWind();
+                (isenActive && name === 't') || (s.flow !== 'wind'
+                    && flowParts(s.flow, s.level).some(([n]) => n === name))) this._invalidateWind();
             if (period && !isActivePeriod) {
                 // Anomaly reference tiles: the reference period's, or in year
                 // / composite mode the climatology's (same-month reference).
@@ -502,7 +559,7 @@ class GlobeApp {
                     // / isentropic caches for the reference period — bust
                     // them so the next render rebuilds with fresh data.
                     if (thetaAnomalyWaiting) invalidateIsentropicCache();
-                    this.updateField();
+                    this._queueRefresh('field');
                 }
                 // σ-anom mode needs the climatology std tile (not an
                 // active-period tile in year/composite mode). When that
@@ -513,7 +570,7 @@ class GlobeApp {
                     && (period === s.climatologyPeriod
                         || (!period && s.climatologyPeriod === 'default')
                         || period === 'default');
-                if (isStdForZscore) this.updateField();
+                if (isStdForZscore) this._queueRefresh('field');
                 // Sliding-climo: a composite-anomaly view in sliding mode
                 // pulls climo tiles from any of the 8 windows
                 // (1961-1990 … 1996-2025). Re-render whenever a mean
@@ -526,7 +583,7 @@ class GlobeApp {
                     && anomalyView
                     && feedsDisplay && dispMonth
                     && slidingClimoWindow;
-                if (isSlidingClimoTile) this.updateField();
+                if (isSlidingClimoTile) this._queueRefresh('field');
                 // Best-match reference: a single-year or year-vs-year
                 // compare view using the "vs. best-match climatology"
                 // option pulls climo tiles from any of the 8 windows.
@@ -536,7 +593,7 @@ class GlobeApp {
                     && anomalyView
                     && feedsDisplay && dispMonth
                     && slidingClimoWindow;
-                if (isBestMatchTile) this.updateField();
+                if (isBestMatchTile) this._queueRefresh('field');
                 // Timeseries panel feeds from per-year tiles that aren't
                 // "active period" for the main renderer — don't miss them.
                 if (s.showTimeseries && s.timeseriesRegion
@@ -546,21 +603,21 @@ class GlobeApp {
                 }
                 // In year / composite mode the diagnostic panels read the
                 // per-year tiles (active-period arrivals, handled below);
-                // the active climatology only feeds the ψ / EP-flux
+                // the active climatology only feeds the Ψ / EP-flux
                 // anomaly baseline.
                 const isActiveClimo = period === s.climatologyPeriod
                     || (period === 'default' && s.climatologyPeriod === 'default');
                 if (isActiveClimo && this._diagMonthMatches(month)
                     && s.showXSection && this._xsAnomActive()
                     && xsDiagUses(s.xsDiag, name)) {
-                    this.updateXSection();
+                    this._queueRefresh('xs');
                 }
                 // The transport panel's storage tendencies read the
                 // climatology's sp / tcwv either side of the averaged months,
                 // whatever time slice the globe shows.
                 if (isActiveClimo && s.showXSection && s.xsDiag === 'transport'
                     && (name === 'sp' || name === 'tcwv') && this._transportNeedsMonth(month)) {
-                    this.updateXSection();
+                    this._queueRefresh('xs');
                 }
                 return;   // don't trigger any of the active-period logic
             }
@@ -568,23 +625,23 @@ class GlobeApp {
             // In θ-coord it gets caught by isenNeedsName above.
             if (feedsDisplay && dispMonth) {
                 if (s.field === 'pv' || isenActive) invalidateIsentropicCache();
-                this.updateField();
+                this._queueRefresh('field');
             }
 
             // Anomaly mode needs all 12 months to compute an accurate annual
             // mean; re-render whenever any month of the current field lands
             // so the anomaly sharpens as tiles come in.
-            if (feedsCurrentField && levelMatches && !dispMonth &&
+            if (feedsCurrentField && (levelMatches || feedsRecipe) && !dispMonth &&
                 s.decompose === 'anomaly') {
-                this.updateField();
+                this._queueRefresh('field');
             }
 
             // Contour-overlay field tiles (independent from the displayed
             // field) — re-render so the contours appear once the overlay
             // tile lands.
-            if (s.showContours && s.contourField && name === s.contourField
-                && monthMatches) {
-                this.updateField();
+            if (s.showContours && s.contourField && monthMatches
+                && fieldIngredients(s.contourField, s.level).some((g) => g.name === name)) {
+                this._queueRefresh('field');
             }
 
             // Barbs are drawn ONCE from the wind cache at rebuild time, so
@@ -601,7 +658,7 @@ class GlobeApp {
                 this.barbs.rebuild(s.viewMode);
             }
 
-            // ψ needs v at every level; M needs u at every level; N² needs T;
+            // Ψ needs v at every level; M needs u at every level; N² needs T;
             // EP flux needs u, v, w, t. Refresh the panel whenever a relevant
             // tile lands so it sharpens as the cache warms up — with the
             // seasonal mean on, the neighbouring months' tiles count too.
@@ -609,15 +666,16 @@ class GlobeApp {
             // Pressure-level field sections mask below ground with sp.
             const xsNeeds = s.xsDiag === 'field'
                 ? feedsCurrentField || (name === 'sp' && FIELDS[s.field]?.type === 'pl')
+                    || (recipe && fieldIngredients(s.field, s.level).some((g) => g.name === name))
                 : xsDiagUses(s.xsDiag, name);
             // The transport panel can average the whole year, and its storage
             // terms read the neighbouring months too.
             const xsMonth = s.xsDiag === 'transport' ? this._transportNeedsMonth(month) : diagMonth;
-            if (s.showXSection && xsNeeds && xsMonth) this.updateXSection();
+            if (s.showXSection && xsNeeds && xsMonth) this._queueRefresh('xs');
             // Lorenz cycle needs u, v, w, t at every level, and sp, for the current month.
             const lorenzIngredient = LORENZ_INGREDIENTS.pl.includes(name) || LORENZ_INGREDIENTS.sl.includes(name);
             if (s.showLorenz && lorenzIngredient && diagMonth) {
-                this.updateLorenz();
+                this._queueRefresh('lorenz');
             }
             // Area-mean time-series: any per-year tile of the displayed
             // field (at the displayed level if level-stratified) feeds the
@@ -637,6 +695,7 @@ class GlobeApp {
         });
         // Prime: ask for the current field, which triggers a fetch.
         this.updateField();
+        if (this.state.vol) this.updateVolume();
         // The wind overlay (particles / barbs) needs u and v at the current
         // level. The main field isn't necessarily u/v/wspd on first load, so
         // kick those fetches explicitly here — otherwise particles respawn
@@ -649,8 +708,8 @@ class GlobeApp {
     initScene() {
         const { w, h } = this.size();
         this.scene = new THREE.Scene();
-        this.camera = new THREE.PerspectiveCamera(32, w / h, 0.1, 100);
-        this.camera.position.set(...cameraFromView(DEFAULT_VIEW, AXIAL_TILT));
+        this.camera = new THREE.PerspectiveCamera(CAMERA_FOV, w / h, 0.1, 100);
+        this.camera.position.set(...cameraFromView(defaultView(this.camera.aspect), AXIAL_TILT));
 
         this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
         this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -1064,22 +1123,15 @@ class GlobeApp {
         this.ctx = this.canvas.getContext('2d');
         this.imageData = this.ctx.createImageData(GRID.nlon, GRID.nlat);
 
-        // Sphere uses a texture with a +0.25 u-offset (see SphereGeometry UV note).
+        // The shading itself is drawn by FieldLayer from the grid values. This
+        // small colour copy of it (one texel per cell) tells the contours and
+        // particles whether they lie on light or dark shading.
         this.texture = new THREE.CanvasTexture(this.canvas);
         this.texture.minFilter = THREE.LinearFilter;
         this.texture.magFilter = THREE.LinearFilter;
         this.texture.wrapS = THREE.RepeatWrapping;
+        this.texture.generateMipmaps = false;
         this.texture.colorSpace = THREE.SRGBColorSpace;
-        this.texture.offset.x = 0.25;
-
-        // Plane uses a clone of the same canvas. Repeat-wrap horizontally so
-        // shifting texture.offset.x changes the central meridian without
-        // revealing an edge.
-        this.mapTexture = new THREE.CanvasTexture(this.canvas);
-        this.mapTexture.minFilter = THREE.LinearFilter;
-        this.mapTexture.magFilter = THREE.LinearFilter;
-        this.mapTexture.wrapS = THREE.RepeatWrapping;
-        this.mapTexture.colorSpace = THREE.SRGBColorSpace;
 
         // Mini-Earth in orbit view shares the same shaded canvas but needs
         // its own texture instance so the +0.25 sphere offset doesn't bleed
@@ -1092,60 +1144,36 @@ class GlobeApp {
         this.earthTexture.offset.x = 0.25;
 
         const sphereGeom = new THREE.SphereGeometry(1, 192, 96);
-        const sphereMat  = new THREE.MeshBasicMaterial({ map: this.texture });
-        this.globe = new THREE.Mesh(sphereGeom, sphereMat);
+        this.fieldLayer = new FieldLayer({ mapW: MAP_W, mapH: MAP_H });
+        this.globe = new THREE.Mesh(sphereGeom, this.fieldLayer.sphereMaterial);
         this.globeGroup.add(this.globe);
 
         const planeGeom = new THREE.PlaneGeometry(MAP_W, MAP_H, GRID.nlon, GRID.nlat);
-        const planeMat  = new THREE.MeshBasicMaterial({ map: this.mapTexture, side: THREE.DoubleSide });
-        this.mapMesh = new THREE.Mesh(planeGeom, planeMat);
+        this.mapMesh = new THREE.Mesh(planeGeom, this.fieldLayer.planeMaterial);
         this.mapGroup.add(this.mapMesh);
 
         // ── swipe-compare overlay (Map view) ─────────────────────────────
-        // A second canvas + texture painted with the reference period; drawn
-        // on a duplicate plane just in front, with a clipping plane that hides
-        // everything to the LEFT of the divider — so the user sees the active
-        // period on the left and the reference period on the right.
-        this.referenceCanvas = document.createElement('canvas');
-        this.referenceCanvas.width = GRID.nlon;
-        this.referenceCanvas.height = GRID.nlat;
-        this.referenceCtx = this.referenceCanvas.getContext('2d');
-        this.referenceImageData = this.referenceCtx.createImageData(GRID.nlon, GRID.nlat);
-        this.referenceTexture = new THREE.CanvasTexture(this.referenceCanvas);
-        this.referenceTexture.minFilter = THREE.LinearFilter;
-        this.referenceTexture.magFilter = THREE.LinearFilter;
-        this.referenceTexture.wrapS = THREE.RepeatWrapping;
-        this.referenceTexture.colorSpace = THREE.SRGBColorSpace;
+        // A second FieldLayer holds the reference period; drawn on a duplicate
+        // plane just in front, with a clipping plane that hides everything to
+        // the LEFT of the divider — so the user sees the active period on the
+        // left and the reference period on the right.
         // Plane equation (1,0,0)·p + constant = 0 → keeps p.x > -constant.
         // Initial constant=0 → keeps right half (x > 0).
         this.splitPlane = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0);
         this.renderer.localClippingEnabled = true;
-        const refMat = new THREE.MeshBasicMaterial({
-            map: this.referenceTexture, side: THREE.DoubleSide,
-            clippingPlanes: [this.splitPlane], clipShadows: false,
-        });
-        this.mapMeshRef = new THREE.Mesh(planeGeom, refMat);
+        // Globe view: a plane through the y-axis, normal in the x-z plane.
+        // Initial (-1,0,0) keeps the western hemisphere (x < 0).
+        // applyCompareSplit rotates it, so the dividing meridian sweeps
+        // east-west across the globe.
+        this.globeSplitPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+        this.refLayer = new FieldLayer({ mapW: MAP_W, mapH: MAP_H,
+            clip: { plane: [this.splitPlane], sphere: [this.globeSplitPlane] } });
+        this.mapMeshRef = new THREE.Mesh(planeGeom, this.refLayer.planeMaterial);
         this.mapMeshRef.position.z = 0.001;   // win z-fight with the active plane
         this.mapMeshRef.visible = false;
         this.mapGroup.add(this.mapMeshRef);
-        // Globe-view companion: a second sphere shell at radius 1.001 with
-        // the reference texture, clipped by a vertical plane through the
-        // y-axis. As compareSplit changes, the plane rotates around y so the
-        // dividing meridian sweeps east-west across the globe.
-        this.referenceSphereTexture = new THREE.CanvasTexture(this.referenceCanvas);
-        this.referenceSphereTexture.minFilter = THREE.LinearFilter;
-        this.referenceSphereTexture.magFilter = THREE.LinearFilter;
-        this.referenceSphereTexture.wrapS = THREE.RepeatWrapping;
-        this.referenceSphereTexture.colorSpace = THREE.SRGBColorSpace;
-        this.referenceSphereTexture.offset.x = 0.25;   // match the active sphere
-        // Plane through y-axis: normal in the x-z plane. Initial (-1,0,0)
-        // keeps the western hemisphere (x < 0). applyCompareSplit rotates it.
-        this.globeSplitPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
-        const globeRefMat = new THREE.MeshBasicMaterial({
-            map: this.referenceSphereTexture,
-            clippingPlanes: [this.globeSplitPlane], clipShadows: false,
-        });
-        this.globeRef = new THREE.Mesh(sphereGeom, globeRefMat);
+        // Globe-view companion: a second sphere shell at radius 1.001.
+        this.globeRef = new THREE.Mesh(sphereGeom, this.refLayer.sphereMaterial);
         this.globeRef.scale.setScalar(1.001);   // tiny outset to win z-fight
         this.globeRef.visible = false;
         this.globeGroup.add(this.globeRef);
@@ -1185,6 +1213,18 @@ class GlobeApp {
         this.globeGroup.add(this.contours.sphereMesh);
         this.mapGroup.add(this.contours.planeMesh);
         this.contours.setVisible(this.state.showContours);
+
+        // Terrain: hillshade under the shading, and the surface pressure that
+        // says where a pressure level is underground.
+        this.surfTexture = gridTexture();
+        for (const layer of [this.fieldLayer, this.refLayer]) layer.uniforms.tSurf.value = this.surfTexture;
+        loadRelief().then((tex) => {
+            if (!tex) return;
+            for (const layer of [this.fieldLayer, this.refLayer]) layer.uniforms.tRelief.value = tex;
+            this._relief = tex;
+            this.volume?.setRelief(tex);
+            this.applyRelief();
+        });
 
         // Labels for the contour isolines. Separate groups for globe vs map
         // since the sprite positions depend on projection.
@@ -1245,14 +1285,9 @@ class GlobeApp {
         this.sun.update(this.state.month);
         this.applySunVisibility();
 
-        // Subtle rim glow on the globe (sphere mode only).
-        const glow = new THREE.Mesh(
-            new THREE.SphereGeometry(1.04, 96, 48),
-            new THREE.MeshBasicMaterial({
-                color: 0x2DBDA0, transparent: true, opacity: 0.07, side: THREE.BackSide,
-            }),
-        );
-        this.globeGroup.add(glow);
+        // Glow around the limb (globe view only).
+        this.atmosphere = makeAtmosphere();
+        this.globeGroup.add(this.atmosphere);
 
         // Orbit view: heliocentric scene with a mini-Earth tied to the same
         // shaded canvas texture. Lives in its own group and toggles via the
@@ -1361,7 +1396,7 @@ class GlobeApp {
 
     // ── coastlines + lakes overlay (Natural Earth 50 m, mirrored on GCS) ─
     async initCoastlines() {
-        this.coastGroup = new THREE.Group();
+        this.coast = new Coastlines({ mapW: MAP_W, mapH: MAP_H, shade: this.texture });
         // Walk a GeoJSON geometry into a list of [lon,lat] rings/lines.
         // Coastlines are LineString / MultiLineString; lakes are Polygon /
         // MultiPolygon (we draw the rings as outlines, not filled).
@@ -1392,82 +1427,37 @@ class GlobeApp {
             fetchFeatures(COASTLINE_URL),
             fetchFeatures(LAKES_URL),
         ]);
-        this.coastFeatures = [...coastRings, ...lakeRings];
-        if (this.coastFeatures.length) this.rebuildCoastlines();
+        const rings = [...coastRings, ...lakeRings];
+        if (!rings.length) return;
+        this.coast.setRings(rings);
+        this.coastReady = true;
+        this.placeCoastlines();
     }
 
-    rebuildCoastlines() {
-        if (!this.coastFeatures) return;
-        this.coastGroup.parent?.remove(this.coastGroup);
-        for (const child of this.coastGroup.children) child.geometry.dispose();
-        this.coastGroup.clear();
-
-        // Single shared material; the ink is per vertex (local to the shading
-        // underneath, see applyCoastlineContrast) so recolouring on a repaint
-        // touches only the colour buffers, never the geometry.
-        this.coastMat = new THREE.LineBasicMaterial({ transparent: true, vertexColors: true, opacity: 0.85 });
-        // R=1.005 → map-mode z = 0.00125, in front of the swipe-compare
-        // reference plane (z=0.001) so coastlines stay visible on the right
-        // half. Original 1.003 put them behind the overlay.
-        const R = 1.005;
-        const seamJump = MAP_W / 2;  // flag if consecutive x-coords wrap the map
-        const isMap = this.state.viewMode === 'map';
-        for (const ring of this.coastFeatures) {
-            const pts = ring.map(([lon, lat]) => {
-                const p = this.project(lat, lon, R);
-                p.lat = lat; p.lon = lon;   // carried through splitAtSeam for the ink lookup
-                return p;
-            });
-            // In map mode the central-meridian shift can split continents across
-            // the seam; drop adjacent points whose x jumps by more than half the
-            // map width into separate Line objects so we don't draw a spurious
-            // stroke across the whole globe.
-            const segments = isMap ? splitAtSeam(pts, seamJump) : [pts];
-            for (const seg of segments) {
-                if (seg.length < 2) continue;
-                const geom = new THREE.BufferGeometry().setFromPoints(seg);
-                const ll = new Float32Array(seg.length * 2);
-                seg.forEach((p, k) => { ll[2 * k] = p.lat; ll[2 * k + 1] = p.lon; });
-                geom.userData.ll = ll;
-                geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(seg.length * 3), 3));
-                this.coastGroup.add(new THREE.Line(geom, this.coastMat));
-            }
-        }
-        this.currentGroup().add(this.coastGroup);
-        this.coastGroup.visible = this.state.showCoastlines;
+    /** Put the coastlines on the globe or the map, at its central meridian. */
+    placeCoastlines() {
+        if (!this.coastReady) return;
+        const flat = this.state.viewMode === 'map';
+        this.coast.setProjection({ flat, mapLon: this.state.mapCenterLon });
+        this.currentGroup().add(this.coast.object);      // moves it if it was elsewhere
+        this.coast.setVisible(this.state.showCoastlines);
         this.applyCoastlineContrast();
+        this.wake();
     }
 
     applyCoastlineContrast(effCmap) {
-        if (!this.coastMat) return;
-        // Track the most recent effective cmap so post-rebuild calls (which
-        // pass nothing) reuse the last value updateField() handed us.
+        // The coastline shader takes its ink from the shading beneath each
+        // vertex; before the first paint, from the colormap as a whole.
         if (effCmap) this._coastEffCmap = effCmap;
         const cmap = this._coastEffCmap || this.state.cmap;
-        // Each vertex takes the ink for the shading beneath it (inkAt); before
-        // the first paint, the colormap-wide fallback.
-        const fallback = meanLuminance(cmap) < 0.45 ? 0 : 1;
-        const dark = new THREE.Color(INK_DARK), light = new THREE.Color(INK_LIGHT);
-        for (const line of this.coastGroup.children) {
-            const g = line.geometry, ll = g.userData.ll, col = g.attributes.color;
-            if (!ll || !col) continue;
-            const a = col.array;
-            for (let k = 0, n = ll.length / 2; k < n; k++) {
-                let w = this.inkAt(ll[2 * k], ll[2 * k + 1]);
-                if (w == null) w = fallback;
-                a[3 * k]     = light.r + w * (dark.r - light.r);
-                a[3 * k + 1] = light.g + w * (dark.g - light.g);
-                a[3 * k + 2] = light.b + w * (dark.b - light.b);
-            }
-            col.needsUpdate = true;
-        }
+        this.coast?.setFallbackInk(meanLuminance(cmap) < 0.45 ? 0 : 1);
     }
 
     // ── local overlay ink ────────────────────────────────────────────
     // Relative luminance of every painted cell, refreshed on each repaint,
-    // so overlays can pick dark or light ink for the shading right under
-    // them (colormap.js#inkWeight). Coastlines and wind particles read it on
-    // the CPU; contours sample the colour texture in their shader.
+    // so the CPU particles can pick dark or light ink for the shading right
+    // under them (colormap.js#inkWeight). Coastlines, contours and the GPU
+    // particles sample the colour texture in their shaders.
     _updateInkLum() {
         const d = this.imageData.data, n = GRID.nlat * GRID.nlon;
         if (!this.inkLum) this.inkLum = new Float32Array(n);
@@ -1494,7 +1484,12 @@ class GlobeApp {
         const getUV = (lat, lon) => this.sampleWind(lat, lon);
         const proj  = (lat, lon, r) => this.project(lat, lon, r);
 
-        this.particles = new ParticleField(getUV, proj, (lat, lon) => this.inkAt(lat, lon));
+        // Advected on the GPU where float textures can be rendered to; the
+        // CPU version otherwise (and with ?cpuwind in the address, to compare).
+        this.particles = GpuParticles.supported(this.renderer) && !/[?&]cpuwind\b/.test(location.search)
+            ? new GpuParticles(this.renderer, () => this.particleGrids(),
+                { mapW: MAP_W, mapH: MAP_H, shade: this.texture })
+            : new ParticleField(getUV, proj, (lat, lon) => this.inkAt(lat, lon));
         this.barbs = new BarbField(getUV, proj);
 
         this.applyWindMode();
@@ -1504,30 +1499,14 @@ class GlobeApp {
     }
 
     applyMapCenterLon() {
-        // Canvas maps uv.x=0 → lon=-180, uv.x=1 → +180. To show lon=centerLon
-        // at plane-centre (uv.x=0.5), the texture sample needs offset
-        // +centerLon/360 so that 0.5 + offset = (centerLon+180)/360.
-        const u = this.state.mapCenterLon / 360;   // [-0.5, 0.5]
-        if (this.mapTexture) {
-            this.mapTexture.wrapS = THREE.RepeatWrapping;
-            this.mapTexture.offset.x = u;
-            this.mapTexture.needsUpdate = true;
-        }
-        // Reference (compare) texture must follow the same shift so the two
-        // halves of the swipe share a coordinate system.
-        if (this.referenceTexture) {
-            this.referenceTexture.wrapS = THREE.RepeatWrapping;
-            this.referenceTexture.offset.x = u;
-            this.referenceTexture.needsUpdate = true;
-        }
-        // Contour overlay on the plane shares the same texture sample space
-        // (see contours.js planeMaterial.uUOffset).
-        if (this.contours?.planeMaterial?.uniforms?.uUOffset) {
-            this.contours.planeMaterial.uniforms.uUOffset.value = u;
-        }
+        // Shading, contours and particles read the central meridian in their
+        // shaders.
+        const lon = this.state.mapCenterLon;
+        for (const layer of [this.fieldLayer, this.refLayer, this.contours]) layer?.setMapLon(lon);
+        this.particles?.setProjection?.({ flat: this.state.viewMode === 'map', mapLon: lon });
         // Coastlines and graticule use project() which now reads state.mapCenterLon.
         if (this.state.viewMode === 'map') {
-            this.rebuildCoastlines();
+            this.placeCoastlines();
             this.rebuildGraticule();
             // Particles store world-space positions but project() depends on
             // mapCenterLon — after a pan the existing trail positions are
@@ -1976,6 +1955,21 @@ class GlobeApp {
         this.particles.setFallbackInk(meanLuminance(cmap) > 0.52 ? 1 : 0);
     }
 
+    /** The flow selector under the wind buttons: shown with particles on,
+     *  options the active climatology has no tiles for disabled. */
+    _syncFlowUI() {
+        const s = this.state;
+        const sel = document.getElementById('flow-select');
+        const row = document.getElementById('flow-row');
+        if (!sel || !row) return;
+        row.hidden = s.windMode !== 'particles' || !(this.particles instanceof GpuParticles);
+        for (const o of sel.options) {
+            o.disabled = flowParts(o.value, 250).some(([n]) => fieldTilesMissing(n, getActivePeriod()).length > 0);
+        }
+        sel.value = s.flow;
+        document.getElementById('flow-help').textContent = FLOWS[s.flow]?.help || '';
+    }
+
     applyWindMode() {
         const m = this.state.windMode;
         if (this.particles)   this.particles.setVisible(m === 'particles');
@@ -1994,6 +1988,7 @@ class GlobeApp {
         const useSurface = meta?.type === 'sl';
         // Same months as the displayed field (3-month or annual mean).
         const seasonal = this._avgWindow();
+        if (this.state.flow !== 'wind') this._refreshFlow(useSurface ? null : level, month, seasonal);
         const uF = useSurface
             ? getField('u10', { month, seasonal })
             : getField('u', { month, level, coord: vCoord, theta, seasonal });
@@ -2013,6 +2008,25 @@ class GlobeApp {
         this.windCache.stale = false;
     }
 
+    /** The particles' (u, v) for a flow other than the wind (flow.js), from
+     *  the active climatology like the wind overlay itself. */
+    _refreshFlow(level, month, seasonal) {
+        const { flow } = this.state;
+        const tiles = flowParts(flow, level).map(([n, L]) => getField(n, { month, level: L ?? 500, seasonal }));
+        if (!tiles.length || tiles.some((t) => !t.isReal)) return;
+        const src = tiles.map((t) => t.values);
+        const c = this.flowCache;
+        if (c && c.flow === flow && src.every((v, i) => v === c.src[i])) return;
+        this.flowCache = { flow, src, ...flowGrids(flow, src, level) };
+    }
+
+    /** What the particles follow: the wind, or the chosen flow once in. */
+    particleGrids() {
+        const w = this.windGrids();
+        if (this.state.flow === 'wind') return w;
+        return this.flowCache?.flow === this.state.flow ? this.flowCache : null;
+    }
+
     /** The wind overlay's source changed (or one of its tiles landed):
      *  rebuild the cache on the next sample. */
     _invalidateWind() {
@@ -2020,7 +2034,8 @@ class GlobeApp {
         this.windCache.tried = false;
     }
 
-    sampleWind(lat, lon) {
+    /** The wind overlay's (u, v) grids, or null while they load. */
+    windGrids() {
         // One rebuild attempt per invalidation, not one per particle: while
         // the wind tiles load, each attempt re-derives a partial θ cube, and
         // particles sample thousands of times a frame — a fresh θ-coordinate
@@ -2030,8 +2045,13 @@ class GlobeApp {
             this.windCache.tried = true;
             this.refreshWindCache();
         }
-        const { u, v, nlat, nlon } = this.windCache;
-        if (!u || !v) return null;
+        return this.windCache.u && this.windCache.v ? this.windCache : null;
+    }
+
+    sampleWind(lat, lon) {
+        const w = this.windGrids();
+        if (!w) return null;
+        const { u, v, nlat, nlon } = w;
         // Grid row 0 = lat +90, col 0 = lon −180.
         const rLat = 90 - lat;
         const rLon = ((lon + 180) % 360 + 360) % 360;
@@ -2070,7 +2090,7 @@ class GlobeApp {
         if (parcelsSec) parcelsSec.hidden = mode !== 'globe';
         this.updateHintForViewMode();
 
-        this.rebuildCoastlines();
+        this.placeCoastlines();
         this.rebuildGraticule();
 
         // Wind overlays + contour labels only attach to globe or map groups;
@@ -2083,6 +2103,7 @@ class GlobeApp {
         overlayParent.add(this.particles.object);
         overlayParent.add(this.barbs.object);
         this.particles.onProjectionChanged();
+        this.particles.setProjection?.({ flat: mode === 'map', mapLon: this.state.mapCenterLon });
         if (this.state.windMode === 'barbs') this.barbs.rebuild(mode);
 
         if (this.contourLabels) {
@@ -2103,11 +2124,164 @@ class GlobeApp {
         this.applyCompareMode();
 
         this.configureCamera();
+        this._syncViewButtons();
+        this.updateVolume();
+    }
+
+    /** Globe | 3-D | Map | Orbit. */
+    _syncViewButtons() {
+        const s = this.state;
+        const on = s.viewMode === 'map' ? 'view-map' : s.viewMode === 'orbit' ? 'view-orbit' : s.vol ? 'view-3d' : 'view-globe';
+        document.querySelectorAll('.view-toggle button').forEach((b) => b.classList.toggle('active', b.id === on));
+    }
+
+    // ── 3-D structure (volume.js) ────────────────────────────────────
+
+    /** Bring the 3-D view in line with the state: the level stack for the
+     *  displayed month and time slice, the look, the card. */
+    updateVolume() {
+        const s = this.state;
+        const S = s.viewMode === 'globe' ? STRUCTURES[s.vol] : null;
+        const card = document.getElementById('vol-card');
+        const cbCard = document.querySelector('.colorbar');
+        document.body.classList.toggle('is-3d', !!S);
+        if (card) card.hidden = !S;
+        if (cbCard) cbCard.hidden = !!S && !s.volShade;
+        if (!S) {
+            if (this.volume) {
+                this.volume.setVisible(false);
+                this.fieldLayer.uniforms.uMute.value = 0;
+                this.particles?.setRadius?.(PARTICLE_RADIUS);
+                this.wake();
+            }
+            return;
+        }
+        if (!this.volume?.object.visible && this._volShown == null) {
+            // Room for the shell of air around the globe, once.
+            const usual = Math.hypot(...cameraFromView(defaultView(this.camera.aspect), AXIAL_TILT));
+            const d = this.camera.position.length(), want = usual * 1.17;
+            if (d < want) { this.camera.position.multiplyScalar(want / d); this.controls.update(); }
+        }
+        this._lastVol = s.vol;
+        if (!this.volume) {
+            this.volume = new VolumeLayer();
+            if (this._relief) this.volume.setRelief(this._relief);
+            this.globeGroup.add(this.volume.object);
+        }
+        const V = this.volume;
+        const iso = isoPair(S, s.volIso ?? S.iso);
+        V.setExaggeration(s.volExag);
+        V.setLook({ iso, colors: S.colors, byHeight: S.byHeight, pMax: S.pMax });
+        this.fieldLayer.uniforms.uMute.value = s.volShade ? 0 : 1;
+        // The particles fly at the height of their pressure level.
+        const pl = FIELDS[s.field]?.type === 'pl' && s.vCoord === 'pressure';
+        this.particles?.setRadius?.(pl ? Math.max(PARTICLE_RADIUS, V.radiusOf(s.level)) : PARTICLE_RADIUS);
+
+        const levels = LEVELS.filter((L) => L >= S.top && fieldHasLevel(S.field, L));
+        const missing = fieldTilesMissing(S.field, s.year != null || s.customRange ? 'per_year' : getActivePeriod());
+        let ready = false;
+        if (!missing.length) {
+            const slice = { month: s.month, seasonal: this._avgWindow(), year: s.year, customRange: s.customRange };
+            const key = JSON.stringify([s.vol, slice, getActivePeriod(), S.combine ? iso[0] : null]);
+            ready = this._volKey === key;
+            if (!ready) {
+                // Asking for a level starts its tiles; ask for all of them.
+                const fs = levels.map((level) => getField(S.field, { ...slice, level }));
+                const also = S.also ? levels.map((level) => getField(S.also, { ...slice, level })) : [];
+                ready = [...fs, ...also].every((f) => f.isReal);
+                if (ready) {
+                    this._volKey = key;
+                    const grids = fs.map((f, i) => (S.eddy ? decompose(f.values, GRID.nlat, GRID.nlon, 'eddy').values
+                        : S.combine ? S.combine(f.values, also[i].values, iso[0]) : f.values));
+                    V.setStack(grids, levels, {
+                        scale: S.scale, key: s.vol,
+                        ms: REDUCED_MOTION || this.gifBusy || (S.combine && this._volIsoShown !== iso[0]) ? 0 : this.playTimer ? BLEND_PLAY_MS : BLEND_MS * 1.6 });
+                    this._volShown = s.vol;
+                    this._volIsoShown = iso[0];
+                    // The next month, so playing and stepping don't wait.
+                    if (!slice.seasonal) {
+                        for (const L of levels) for (const g of fieldIngredients(S.field, L)) {
+                            prefetchField(g.name, { level: g.level, months: [s.month % 12 + 1],
+                                ...(s.year != null ? { period: 'per_year', year: s.year } : {}) });
+                        }
+                    }
+                }
+            }
+        }
+        // Keep last month's surfaces up while the next ones load, but never
+        // another structure's.
+        V.setVisible(this._volShown === s.vol && !missing.length);
+        this._volReady = ready || !!missing.length;
+        this._syncVolumeCard(S, iso, { ready, missing });
+        this.wake(600);
+    }
+
+    _syncVolumeCard(S, iso, { ready, missing }) {
+        const s = this.state, el = (id) => document.getElementById(id);
+        if (!el('vol-card')) return;
+        el('vol-select').value = s.vol;
+        const range = el('vol-iso');
+        range.min = S.min; range.max = S.max; range.step = S.step; range.value = s.volIso ?? S.iso;
+        const num = (v) => String(Math.abs(v)).replace(/^(\d+\.\d{3})\d+$/, '$1');
+        el('vol-iso-value').textContent = `${num(s.volIso ?? S.iso)} ${S.units}`;
+        el('vol-exag').value = s.volExag;
+        el('vol-exag-value').textContent = `×${s.volExag}`;
+        el('vol-shade').checked = s.volShade;
+        const css = (c) => `rgb(${c.slice(0, 3).map((x) => Math.round(x * 255)).join(' ')})`;
+        const legend = el('vol-legend');
+        legend.textContent = '';
+        if (S.byHeight) {
+            const c = Object.assign(document.createElement('canvas'), { width: 240, height: 8, className: 'vol-ramp' });
+            fillColorbar(c, S.byHeight.cmap);
+            const lab = (p) => Object.assign(document.createElement('span'), { textContent: `${p} hPa` });
+            legend.append(lab(S.byHeight.pLow), c, lab(S.byHeight.pHigh));
+        } else {
+            iso.forEach((v, i) => {
+                if (v == null) return;
+                const row = document.createElement('span');
+                const sw = Object.assign(document.createElement('i'), { className: 'vol-swatch' });
+                sw.style.background = css(S.colors[i]);
+                row.append(sw, `${v < 0 ? '−' : S.kind === 'signed' ? '+' : ''}${num(v)}`);
+                legend.append(row);
+            });
+        }
+        const slice = s.year != null || s.customRange ? this._diagSourceSuffix() : s.annual ? ' · annual mean'
+            : ` · ${s.seasonal ? windowMonths(s.month, true).map((m) => MONTHS[m - 1][0]).join('') : MONTHS[s.month - 1]}`;
+        el('vol-status').textContent = missing.length
+            ? `Not built for ${s.year != null || s.customRange ? 'single years or composites' : `the ${activePeriodLabel().replace('-', '–')} climatology`}.`
+            : !ready ? 'Loading the level stack…'
+            : this.volume.empty ? 'No air reaches this value: lower the slider.'
+            : `${LEVELS.find((L) => L >= S.top && fieldHasLevel(S.field, L))}–1000 hPa${slice}`;
+        el('vol-note').textContent = S.note;
+        // Above the colour bar when that is showing too.
+        const cb = document.querySelector('.colorbar');
+        el('vol-card').style.setProperty('--vol-lift', s.volShade && cb ? `${cb.offsetHeight + 10}px` : '0px');
+    }
+
+    _bindVolumeUI() {
+        const el = (id) => document.getElementById(id);
+        const sel = el('vol-select');
+        if (!sel) return;
+        for (const [value, S] of Object.entries(STRUCTURES)) {
+            sel.appendChild(Object.assign(document.createElement('option'), { value, textContent: S.label }));
+        }
+        const choose = (vol) => {
+            const patch = { vol, volIso: null };
+            // Fly the particles where the structure is.
+            if (FIELDS[this.state.field]?.type === 'pl' && this.state.vCoord === 'pressure'
+                && fieldHasLevel(this.state.field, STRUCTURES[vol].level)) patch.level = STRUCTURES[vol].level;
+            this.setState(patch);
+            this.populateLevelSelect();
+        };
+        sel.addEventListener('change', () => choose(sel.value));
+        el('vol-iso').addEventListener('input', (e) => this.setState({ volIso: +e.target.value }));
+        el('vol-exag').addEventListener('input', (e) => this.setState({ volExag: +e.target.value }));
+        el('vol-shade').addEventListener('change', (e) => this.setState({ volShade: e.target.checked }));
     }
 
     configureCamera() {
         if (this.state.viewMode === 'globe') {
-            this.camera.position.set(...cameraFromView(DEFAULT_VIEW, AXIAL_TILT));
+            this.camera.position.set(...cameraFromView(defaultView(this.camera.aspect), AXIAL_TILT));
             this.controls.enableRotate = true;
             this.controls.enablePan = false;
             this.controls.minDistance = 1.4;
@@ -2153,15 +2327,16 @@ class GlobeApp {
         if ('viewMode' in patch && patch.viewMode !== this.state.viewMode) {
             this.setViewMode(patch.viewMode);
             // Sync the view-toggle button row.
-            const map = { globe: 'view-globe', map: 'view-map', orbit: 'view-orbit' };
-            document.querySelectorAll('.view-toggle button').forEach(b =>
-                b.classList.toggle('active', b.id === map[patch.viewMode]));
             delete patch.viewMode;
         }
         // Choosing a month (selector, slider, play, arrow keys, GIF month
         // cycle) leaves the annual mean.
         if ('month' in patch && !('annual' in patch) && this.state.annual) patch.annual = false;
+        // The eddy fields live on pressure levels only.
+        if (isPressureOnly(patch.field ?? this.state.field)
+            && (patch.vCoord ?? this.state.vCoord) === 'theta') patch.vCoord = 'pressure';
         Object.assign(this.state, patch);
+        if ((patch.year ?? patch.customRange ?? patch.compareYear) != null) this._loadPerYearNow?.();
         if ('field' in patch) {
             // Manual colorbar override almost certainly doesn't apply to the
             // new field — drop it so the user sees the new field's natural
@@ -2173,14 +2348,14 @@ class GlobeApp {
             this.state.xsUserVmax = null;
         }
         if ('xsDiag' in patch || 'xsAnom' in patch || 'trQty' in patch) {
-            // Each xs diagnostic has its own units (ψ in 10⁹ kg/s, M in 10⁹
+            // Each xs diagnostic has its own units (Ψ in 10⁹ kg/s, M in 10⁹
             // m²/s, N² in 10⁻⁴ s⁻², EP flux, budgets …), and an anomaly spans
             // a fraction of the full field's range. A clamp set for one mode
             // is meaningless for the next, so reset on mode change.
             this.state.xsUserVmin = null;
             this.state.xsUserVmax = null;
         }
-        if ('showCoastlines' in patch && this.coastGroup) this.coastGroup.visible = !!patch.showCoastlines;
+        if ('showCoastlines' in patch)                    this.coast?.setVisible(!!patch.showCoastlines);
         if ('showGraticule' in patch && this.gratGroup)   this.gratGroup.visible   = !!patch.showGraticule;
         if ('showContours' in patch && this.contours)     this.contours.setVisible(!!patch.showContours);
         if ('contourField' in patch) {
@@ -2196,6 +2371,10 @@ class GlobeApp {
             this.updateField();
         }
         if ('showSun' in patch || 'viewMode' in patch)    this.applySunVisibility();
+        if ('showRelief' in patch)                        this.applyRelief();
+        if ('showGround' in patch)                        this._updateGroundMask();
+        if ('filledContours' in patch)                    this.updateField();
+        this.wake();
         if ('month' in patch || 'seasonal' in patch || 'annual' in patch
             || 'year' in patch || 'customRange' in patch) this._refreshSeasonalLabel();
         if ('annual' in patch) {
@@ -2207,7 +2386,19 @@ class GlobeApp {
         }
         if ('month' in patch && this.sun)                 this.sun.update(this.state.month);
         if ('month' in patch && this.orbit)               this.orbit.update(this.state.month, this.spinAngle, this.camera);
+        if (['vol', 'volIso', 'volExag', 'volShade', 'month', 'seasonal', 'annual', 'year', 'customRange',
+             'climatologyPeriod', 'level', 'field', 'vCoord'].some((k) => k in patch)) {
+            if ('vol' in patch) this._syncViewButtons();
+            if (this.state.vol || 'vol' in patch) this.updateVolume();
+        }
         if ('windMode' in patch) this.applyWindMode();
+        if ('flow' in patch || ('field' in patch || 'level' in patch) && this.state.flow !== 'wind') {
+            this._invalidateWind();
+            for (const [n, L] of flowParts(this.state.flow, FIELDS[this.state.field]?.type === 'sl' ? null : this.state.level)) {
+                prefetchField(n, { level: L });
+            }
+        }
+        if ('windMode' in patch || 'flow' in patch) this._syncFlowUI();
         if ('cmap' in patch) this.applyParticleContrast();
         if ('slidingClimo' in patch) {
             // Toggling sliding climo affects both the composite anomaly
@@ -2778,7 +2969,7 @@ class GlobeApp {
      *  event year — with a season's December from the year before (DJF
      *  1998 reads Dec 1997). `slotsFn` gives the months as era5.js
      *  windowSlots does. `withClimo` adds the climatology for those months
-     *  (the ψ / EP-flux anomaly baseline). */
+     *  (the Ψ / EP-flux anomaly baseline). */
     _prefetchIngredients(ing, withClimo = false, slotsFn = () => this._diagSlots()) {
         const src = this._diagSource();
         const levels = this._ingLevels(ing, withClimo && src ? [src, null] : [src]);
@@ -2874,7 +3065,7 @@ class GlobeApp {
 
     /** The diagnostic couldn't be drawn. Usually its ingredient tiles aren't
      *  cached yet: start the fetches and say so in the panel, instead of
-     *  drawing the plain field section under a ψ / EP-flux label (which is
+     *  drawing the plain field section under a Ψ / EP-flux label (which is
      *  what a shared link to a diagnostic used to show, since URL restore
      *  bypasses setState and its prefetch). onFieldLoaded re-runs
      *  updateXSection as tiles land. If the tiles are all there, the
@@ -2915,7 +3106,7 @@ class GlobeApp {
         const seasonal = this._avgWindow();   // 3-month or annual mean, or neither
         // The panel shows the globe's time slice — climatology, one year or
         // a composite — with the seasonal mean when it's on. Diagnostics read
-        // it as a diag_source descriptor (+ the ψ / EP-flux anomaly flag);
+        // it as a diag_source descriptor (+ the Ψ / EP-flux anomaly flag);
         // the field sections take the same slice through getField.
         const source = this._diagSource();
         const anomaly = this._xsAnomActive();
@@ -3059,7 +3250,7 @@ class GlobeApp {
         }
         // Propagate display options into the renderer: gridlines always on,
         // contours gated by the main Contours toggle for field sections,
-        // but forced on in diagnostic modes (ψ and M tell their story via
+        // but forced on in diagnostic modes (Ψ and M tell their story via
         // isolines — contour slope IS the pedagogy). Diagnostics that flag
         // suppressContours (M-budget) opt out — their data is too noisy after
         // double-derivative amplification for the fwidth-based overlay.
@@ -3069,11 +3260,18 @@ class GlobeApp {
         if (zm.contourInterval == null) {
             zm.contourInterval = FIELDS[field]?.contour || 0;
         }
-        // ψ and the M/Q/H budgets open on 1000–100 hPa, the stratosphere a
+        // Ψ and the M/Q/H budgets open on 1000–100 hPa, the stratosphere a
         // toggle away; EP flux starts at 50 hPa, below the 10 hPa row whose
         // ∇·F it leaves out.
-        const pTop = this._xsPlotTop(xsDiag, zm);
+        // The transient eddies start at 50 hPa.
+        const pTop = xsDiag === 'field' ? FIELDS[field]?.levels?.[0] : this._xsPlotTop(xsDiag, zm);
         if (pTop) zm = cropSectionTop(zm, pTop);
+        // A signed field's section keeps white on zero, as on the globe.
+        if (xsDiag === 'field' && FIELDS[field]?.symmetric && this.state.decompose === 'total'
+            && this.state.kind !== 'std') {
+            const a = Math.max(Math.abs(zm.vmin), Math.abs(zm.vmax));
+            zm.vmin = -a; zm.vmax = a;
+        }
         // User colorbar overrides, applied post-compute so renderCrossSection
         // and the colorbar DOM both reflect the same clamped range.
         if (this.state.xsUserVmin != null) zm.vmin = this.state.xsUserVmin;
@@ -3117,8 +3315,8 @@ class GlobeApp {
                 const extra = zm.type === 'pl' && zm.levels.includes(400) ? ' · with 400 and 600 hPa' : '';
                 const desc = {
                     psi: (anomaly
-                        ? `ψ′ = ψ(selection) − ψ(${ref}) · ψ = (2π a cos φ / g) · ∫₀ᵖ [v] dp`
-                        : 'ψ(φ, p) = (2π a cos φ / g) · ∫₀ᵖ [v] dp')
+                        ? `Ψ′ = Ψ(selection) − Ψ(${ref}) · Ψ = (2π a cos φ / g) · ∫₀ᵖ [v] dp`
+                        : 'Ψ(φ, p) = (2π a cos φ / g) · ∫₀ᵖ [v] dp')
                         + (extra || ' · 12 levels: reads ~9 % high (no 400, 600 hPa in this tree)'),
                     M:   'M = (Ω a cos φ + [u]) · a cos φ · [u] over the air · hatched: below ground',
                     ug:  '[u_g] = -(g/f) · [∂z/∂y] over the air · masked |φ| < 5° (f → 0) · hatched: below ground',
@@ -3449,24 +3647,26 @@ class GlobeApp {
         this.ctx.putImageData(this.imageData, 0, 0);
         this._updateInkLum();
         this.texture.needsUpdate = true;
-        if (this.mapTexture) this.mapTexture.needsUpdate = true;
         if (this.earthTexture) this.earthTexture.needsUpdate = true;
+        if (f.isReal) { this.particles?.setShadeReady?.(); this.coast?.setShadeReady(); }
 
-        // Paint the reference period into the second canvas (right half of
-        // the swipe). Same cmap + range as the active so the comparison is
-        // honest. When compare is off OR no reference is loaded, leave the
-        // reference texture as-is (it's hidden by mapMeshRef.visible=false).
-        if (refValues) {
-            fillRGBA(this.referenceImageData.data, refValues, {
-                vmin: decomp.vmin, vmax: decomp.vmax, cmap: effCmap,
-            });
-            this.referenceCtx.putImageData(this.referenceImageData, 0, 0);
-            this.referenceTexture.needsUpdate = true;
-            // Both the map plane (referenceTexture) and the globe shell
-            // (referenceSphereTexture) wrap the same canvas — flag the
-            // sphere variant too so globe-view compare stays in sync.
-            if (this.referenceSphereTexture) this.referenceSphereTexture.needsUpdate = true;
-        }
+        // Fields of one kind (another month, level, year of the same
+        // variable) blend into each other; anything else switches at once.
+        const blendMs = REDUCED_MOTION || !f.isReal || this.gifBusy ? 0 : this.playTimer ? BLEND_PLAY_MS : BLEND_MS;
+        const blendKey = f.isReal ? [field, effMode, kind, isStdAnomaly, compareActive && this.state.compareStyle].join('|') : null;
+        const paint = { vmin: decomp.vmin, vmax: decomp.vmax, blendKey, blendMs };
+        this.fieldLayer.setData(decomp.values, { ...paint, cmap: effCmapFinal });
+        // The reference period on the right half of the swipe, in the same
+        // colours and range so the comparison is honest. Left as it is when
+        // compare is off or no reference is loaded (the mesh is hidden).
+        if (refValues) this.refLayer.setData(refValues, { ...paint, cmap: effCmap });
+        // Filled contours: steps at the field's own contour interval, for the
+        // shaded quantity as it is (a departure gets a finer step below).
+        const band = this.state.filledContours
+            ? bandInterval(FIELDS[field]?.contour, decomp.vmin, decomp.vmax) : 0;
+        this._band = band;
+        for (const layer of [this.fieldLayer, this.refLayer]) layer.uniforms.uBand.value = band;
+        this._updateGroundMask();
         // Stash the reference values so hover lookup can return the right
         // half's value when the cursor is over the reference period.
         this._referenceValues = refValues;
@@ -3488,11 +3688,43 @@ class GlobeApp {
             decomposeMode: isStdAnomaly ? 'std-anomaly' : mode,
             isSymmetric: decomp.symmetric,
             effCmap: effCmapFinal,
+            band,
         };
+        this._contourBlend = { key: blendKey && `${this.state.contourField || field}`, ms: blendMs };
         this.updateContours(fDecorated);
         this.applyCoastlineContrast(effCmapFinal);
         this.updateStatus(f);   // status reflects raw tile, not the transform
         this.emit('field-updated', { field: fDecorated });
+    }
+
+    /** Strength of the terrain's hillshade under the shading. */
+    applyRelief() {
+        for (const layer of [this.fieldLayer, this.refLayer]) {
+            layer.uniforms.uRelief.value = this.state.showRelief ? 0.55 : 0;
+        }
+        this.wake();
+    }
+
+    /** Hatch the displayed pressure level where it is below the surface: the
+     *  same months' surface pressure against the level (p > p_s). */
+    _updateGroundMask() {
+        const s = this.state;
+        const on = s.showGround && FIELDS[s.field]?.type === 'pl' && s.vCoord === 'pressure'
+            && s.level >= GROUND_LEVEL_MIN;
+        let level = 0;
+        if (on) {
+            const sp = getField('sp', { month: s.month, seasonal: this._avgWindow(),
+                                        year: s.year, customRange: s.customRange });
+            if (sp.isReal) {
+                if (this._surfShown !== sp.values) {
+                    packGrid(this.surfTexture.image.data, sp.values);
+                    this.surfTexture.needsUpdate = true;
+                    this._surfShown = sp.values;
+                }
+                level = s.level;
+            }
+        }
+        for (const layer of [this.fieldLayer, this.refLayer]) layer.uniforms.uGround.value = level;
     }
 
     /** Show / hide the loading overlay. With `notice`, the card shows that
@@ -3669,7 +3901,7 @@ class GlobeApp {
         }
     }
 
-    /** ψ / EP-flux anomaly view: selection − active climatology. Only
+    /** Ψ / EP-flux anomaly view: selection − active climatology. Only
      *  meaningful while the globe shows a year or a composite. */
     _xsAnomActive() {
         const s = this.state;
@@ -3798,21 +4030,14 @@ class GlobeApp {
         const fill = (sel, include, value) => {
             if (!sel) return;
             for (const og of [...sel.querySelectorAll('optgroup')]) og.remove();
-            // One <optgroup> per category, in FIELDS insertion order, so the
-            // dropdown reads as a guided tour (Dynamics → Moisture → … → TOA).
-            const groups = new Map();
-            for (const [key, meta] of Object.entries(FIELDS)) {
-                if (!include(key, meta)) continue;
-                const g = meta.group || 'Other';
-                if (!groups.has(g)) groups.set(g, []);
-                groups.get(g).push([key, meta]);
-            }
-            for (const [groupName, entries] of groups) {
+            for (const [topic, keys] of FIELD_GROUPS) {
+                const listed = keys.filter((k) => include(k, FIELDS[k]));
+                if (!listed.length) continue;
                 const og = document.createElement('optgroup');
-                og.label = groupName;
-                for (const [key, meta] of entries) {
+                og.label = topic;
+                for (const key of listed) {
                     og.appendChild(Object.assign(document.createElement('option'),
-                        { value: key, textContent: meta.name }));
+                        { value: key, textContent: (FIELDS[key] || PANELS[key]).name }));
                 }
                 sel.appendChild(og);
             }
@@ -3820,16 +4045,18 @@ class GlobeApp {
         };
         const s = this.state;
         fill(document.getElementById('field-select'),
-             (key) => this._fieldListed(key, s.field), s.field);
+             (key) => (PANELS[key] ? key !== 'xs:transport' || !transportTilesMissing(null).length
+                                   : this._fieldListed(key, s.field)), s.field);
         fill(document.getElementById('contour-field-select'),
-             (key, meta) => meta.contour != null && this._fieldListed(key, s.contourField),
+             (key, meta) => meta?.contour != null && this._fieldListed(key, s.contourField),
              s.contourField || '');
+        this._syncFlowUI();
         const diagSel = document.getElementById('xs-diag-select');
         this._transportOpt ??= diagSel?.querySelector('option[value="transport"]');
         const opt = this._transportOpt;
         if (diagSel && opt) {
             const want = s.xsDiag === 'transport' || !transportTilesMissing(null).length;
-            if (want && !opt.parentNode) diagSel.appendChild(opt);
+            if (want && !opt.parentNode) diagSel.querySelector('option[value="hbudget"]').before(opt);
             if (!want && opt.parentNode) opt.remove();
             diagSel.value = s.xsDiag;
         }
@@ -3948,6 +4175,7 @@ class GlobeApp {
 
     /** Redraw whichever diagnostic panels are open. */
     _refreshDiagPanels() {
+        if (this.state.vol) this.updateVolume();
         if (this.state.showXSection) this.updateXSection();
         if (this.state.showLorenz) this.updateLorenz();
     }
@@ -4030,7 +4258,7 @@ class GlobeApp {
     applyDecomposition(f, mode) {
         if (mode === 'total' || !mode) {
             // Honour the cross-month aggregated vmin/vmax that getField
-            // already computed (era5.js aggregateStats for raw fields,
+            // already computed (era5.js sliceRanges for raw fields,
             // aggregateRangeByPrefix for derived). Recomputing per-month range
             // via statsOf would shift the colorbar on every month-scrub.
             // symmetric:false here so effCmap respects the user's cmap choice;
@@ -4269,6 +4497,10 @@ class GlobeApp {
                 // component tiles aren't the right source. Route through
                 // getField which hits computeDerived and fills the per-month
                 // cache opportunistically.
+                // Ask for all twelve months: a link, a field change or the
+                // σ-anom button can get here with only the displayed month
+                // loaded, and that month minus itself is zero everywhere.
+                if (meta.derived !== true) prefetchField(this.state.field, { level: useLevel });
                 annualMean = meta.derived === true
                     ? annualMeanFrom(
                         (m) => {
@@ -4418,7 +4650,7 @@ class GlobeApp {
             return;
         }
 
-        this.contours.setData(contourValues);
+        this.contours.setData(contourValues, this._contourBlend);
         this.contours.setInterval(interval);
         // Zero-line emphasis follows the contour-source field's cmap so
         // u/v / vorticity / divergence / etc still get the zero-isoline
@@ -4492,8 +4724,12 @@ class GlobeApp {
         // Searchable pickers layered over the field and contour-overlay
         // selects (field_picker.js). The selects stay the source of truth:
         // _refreshFieldPickers fills them, change listeners below read them.
+        const topicWords = {};
+        for (const [, keys, aka] of FIELD_GROUPS) for (const k of keys) topicWords[k] = aka;
         const describeField = (key) => {
             const meta = FIELDS[key];
+            const P = PANELS[key];
+            if (P) return { units: '', badge: 'panel', levels: P.open.showLorenz ? 'energy cycle panel' : 'latitude–pressure panel', hint: P.hint, aka: P.aka, topic: topicWords[key] };
             if (!meta) return null;
             const h = FIELD_HINTS[key] || {};
             return {
@@ -4502,13 +4738,13 @@ class GlobeApp {
                 levels: meta.thetaOnly ? 'isentropic levels'
                       : meta.type === 'pl' ? 'pressure levels' : 'single level',
                 hint: h.hint || meta.note,
-                aka: h.aka,
+                aka: h.aka, topic: topicWords[key],
             };
         };
         this.fieldPicker = new FieldPicker(fieldSel, {
             describe: describeField,
             recentKey: 'gc-atlas.recent-fields',
-            placeholder: 'Search fields: jet, ω, IVT, cloud…',
+            placeholder: 'Search: jet, Hadley cell, ω, heat flux…',
         });
         const contourSelEl = document.getElementById('contour-field-select');
         if (contourSelEl) {
@@ -4522,7 +4758,9 @@ class GlobeApp {
         // rebuilt as manifests land — see _refreshFieldPickers.
         this._refreshFieldPickers();
         fieldSel.addEventListener('change', () => {
-            const field = fieldSel.value;
+            // A panel entry opens its diagnostic over the field it belongs to.
+            const open = PANELS[fieldSel.value]?.open;
+            const field = open?.field ?? fieldSel.value;
             const meta = FIELDS[field];
             const patch = { field };
             if (meta.cmap) patch.cmap = meta.cmap;
@@ -4532,10 +4770,18 @@ class GlobeApp {
             if (isThetaOnly(field)) {
                 patch.vCoord = 'theta';
                 if (meta.defaultLevel) patch.theta = meta.defaultLevel;
-            } else if (meta.type === 'pl' && meta.defaultLevel && this.state.vCoord === 'pressure') {
+            } else if (meta.type === 'pl' && meta.defaultLevel
+                && (this.state.vCoord === 'pressure' || meta.pressureOnly)) {
                 patch.level = meta.defaultLevel;
             }
+            if (open) {
+                Object.assign(patch, open);
+                if (open.xsDiag) Object.assign(patch, { showXSection: true, xsArc: null });
+                if (open.level) patch.vCoord = 'pressure';
+                fieldSel.value = field;
+            }
             this.setState(patch);
+            if (open) this._syncUIFromState();
             document.getElementById('cmap-select').value = this.state.cmap;
             this.refreshVCoordUI();
         });
@@ -4694,6 +4940,16 @@ class GlobeApp {
         document.getElementById('toggle-sun').addEventListener('change', (e) => {
             this.setState({ showSun: e.target.checked });
         });
+        for (const [id, key] of [['toggle-filled', 'filledContours'], ['toggle-relief', 'showRelief'], ['toggle-ground', 'showGround']]) {
+            document.getElementById(id)?.addEventListener('change', (e) => this.setState({ [key]: e.target.checked }));
+        }
+        const flowSel = document.getElementById('flow-select');
+        if (flowSel) {
+            for (const [value, F] of Object.entries(FLOWS)) {
+                flowSel.appendChild(Object.assign(document.createElement('option'), { value, textContent: F.label }));
+            }
+            flowSel.addEventListener('change', () => this.setState({ flow: flowSel.value }));
+        }
         // Wind overlay mode: segmented control (Off / Particles / Barbs)
         document.querySelectorAll('[data-wind-mode]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -5120,7 +5376,7 @@ class GlobeApp {
                 this.setState({ xsDiag: diagSel.value });
             });
         }
-        // ψ / EP flux: show the selected year / composite minus the active
+        // Ψ / EP flux: show the selected year / composite minus the active
         // climatology. The row only shows while that comparison exists.
         const anomToggle = document.getElementById('xs-anom-toggle');
         if (anomToggle) {
@@ -5216,17 +5472,13 @@ class GlobeApp {
         });
 
         // View-mode toggle (Globe | Map | Orbit)
-        const btnGlobe = document.getElementById('view-globe');
-        const btnMap   = document.getElementById('view-map');
-        const btnOrbit = document.getElementById('view-orbit');
-        const setActive = (mode) => {
-            btnGlobe.classList.toggle('active', mode === 'globe');
-            btnMap.classList.toggle('active',   mode === 'map');
-            btnOrbit.classList.toggle('active', mode === 'orbit');
-        };
-        btnGlobe.addEventListener('click', () => { this.setViewMode('globe'); setActive('globe'); });
-        btnMap.addEventListener('click',   () => { this.setViewMode('map');   setActive('map'); });
-        btnOrbit.addEventListener('click', () => { this.setViewMode('orbit'); setActive('orbit'); });
+        // (Globe | 3-D | Map | Orbit): 3-D is the globe with a structure on it.
+        const view = (id, patch) => document.getElementById(id)?.addEventListener('click', () => this.setState(patch()));
+        view('view-globe', () => ({ viewMode: 'globe', vol: null }));
+        view('view-3d',    () => ({ viewMode: 'globe', vol: this.state.vol || this._lastVol || 'jet' }));
+        view('view-map',   () => ({ viewMode: 'map' }));
+        view('view-orbit', () => ({ viewMode: 'orbit' }));
+        this._bindVolumeUI();
 
         // Sync the UI chrome with state after bindUI wiring is done — picks
         // up any URL-hash state that was merged in at construct time.
@@ -5281,9 +5533,7 @@ class GlobeApp {
         backdrop?.addEventListener('click', () => setDrawer(false));
         // Auto-close on any view-mode or field change so the user sees the result.
         const closeOnSelect = () => { if (window.innerWidth <= 820) setDrawer(false); };
-        btnGlobe.addEventListener('click', closeOnSelect);
-        btnMap.addEventListener('click', closeOnSelect);
-        btnOrbit.addEventListener('click', closeOnSelect);
+        document.querySelectorAll('.view-toggle button').forEach((b) => b.addEventListener('click', closeOnSelect));
 
         this.refreshLevelAvailability();
         this.on('field-updated', ({ field }) => this.updateColorbar(field));
@@ -5440,6 +5690,7 @@ class GlobeApp {
         const f = this.state.field;
         const slIng = slDerivedIngredients(f);
         if (slIng) return slIng;
+        if (FIELDS[f]?.recipe) return [...new Set(fieldIngredients(f, this.state.level).map((g) => g.name))];
         const isenActive = this.state.vCoord === 'theta';
         if (f === 'pv')   return ['t', 'pv'];
         if (f === 'wspd') return isenActive ? ['t', 'u', 'v'] : ['u', 'v'];
@@ -5474,7 +5725,10 @@ class GlobeApp {
         const ingredients = this._compositeIngredientFields();
         const meta = FIELDS[this.state.field];
         const allLevels = !!((meta?.derived && meta.type === 'pl') || this.state.vCoord === 'theta');
-        const lvls = allLevels ? LEVELS : [meta?.type === 'pl' ? this.state.level : null];
+        const lvls = meta?.recipe
+            ? [...new Set(fieldIngredients(this.state.field, this.state.level).map((g) => g.level).filter((L) => L != null))]
+            : allLevels ? LEVELS : [meta?.type === 'pl' ? this.state.level : null];
+        if (!lvls.length) lvls.push(null);
         for (const y of years) {
             for (const ing of ingredients) {
                 for (const L of lvls) {
@@ -5715,19 +5969,16 @@ class GlobeApp {
                     stepLevel(-1);
                     break;
                 case 'g': case 'G':
-                    this.setViewMode('globe');
-                    document.querySelectorAll('.view-toggle button').forEach(b =>
-                        b.classList.toggle('active', b.id === 'view-globe'));
+                    this.setState({ viewMode: 'globe', vol: null });
                     break;
                 case 'm': case 'M':
-                    this.setViewMode('map');
-                    document.querySelectorAll('.view-toggle button').forEach(b =>
-                        b.classList.toggle('active', b.id === 'view-map'));
+                    this.setState({ viewMode: 'map' });
                     break;
                 case 'o': case 'O':
-                    this.setViewMode('orbit');
-                    document.querySelectorAll('.view-toggle button').forEach(b =>
-                        b.classList.toggle('active', b.id === 'view-orbit'));
+                    this.setState({ viewMode: 'orbit' });
+                    break;
+                case 'd': case 'D':
+                    this.setState({ viewMode: 'globe', vol: this.state.vol ? null : this._lastVol || 'jet' });
                     break;
                 case 'c': case 'C': {
                     const next = !this.state.showContours;
@@ -5769,7 +6020,7 @@ class GlobeApp {
                         <tr><td><kbd>Space</kbd></td><td>Play / pause months</td></tr>
                         <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Previous / next month</td></tr>
                         <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Up / down a vertical level (altitude direction)</td></tr>
-                        <tr><td><kbd>G</kbd> <kbd>M</kbd> <kbd>O</kbd></td><td>Globe / Map / Orbit view</td></tr>
+                        <tr><td><kbd>G</kbd> <kbd>D</kbd> <kbd>M</kbd> <kbd>O</kbd></td><td>Globe / 3-D / Map / Orbit view</td></tr>
                         <tr><td><kbd>F</kbd></td><td>Find a field (search the field list)</td></tr>
                         <tr><td><kbd>C</kbd></td><td>Toggle contours</td></tr>
                         <tr><td><kbd>A</kbd></td><td>Cycle decomposition (total → anomaly → zonal → eddy)</td></tr>
@@ -6202,7 +6453,9 @@ class GlobeApp {
         cancelBtn.addEventListener('click', close);
         modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
 
+        const globe = this;
         const exporter = new GifExporter({
+            set gifBusy(v) { globe.gifBusy = v; },
             renderer: this.renderer,
             state: this.state,
             setState: (p) => this.setState(p),
@@ -6210,6 +6463,7 @@ class GlobeApp {
             // "Ready" = the currently-rendered field came back as a real
             // tile, not the pending placeholder.
             getIsReady: () => {
+                if (this.state.vol && this.state.viewMode === 'globe' && !this._volReady) return false;
                 const { field, level, theta, vCoord, month } = this.state;
                 return !!getField(field, { month, level, coord: vCoord, theta }).isReal;
             },
@@ -6287,8 +6541,9 @@ class GlobeApp {
         const current = isen ? this.state.theta : this.state.level;
         levelSel.innerHTML = '';
         for (const v of values) {
+            const gone = !isen && !fieldHasLevel(this.state.field, v);
             levelSel.appendChild(Object.assign(document.createElement('option'),
-                { value: v, textContent: `${v} ${unit}` }));
+                { value: v, textContent: `${v} ${unit}${gone ? ' (no data)' : ''}`, disabled: gone }));
         }
         // Snap to the nearest legal value if the current one isn't in the menu.
         const closest = values.reduce((best, v) =>
@@ -6304,10 +6559,8 @@ class GlobeApp {
     // restored view paints with the matching control chrome.
     _syncUIFromState() {
         const s = this.state;
-        // View toggle (Globe / Map / Orbit).
-        const map = { globe: 'view-globe', map: 'view-map', orbit: 'view-orbit' };
-        document.querySelectorAll('.view-toggle button').forEach(b =>
-            b.classList.toggle('active', b.id === map[s.viewMode]));
+        // View toggle (Globe / 3-D / Map / Orbit).
+        this._syncViewButtons();
         if (s.viewMode && s.viewMode !== 'globe') this.setViewMode(s.viewMode);
         // Segmented toggles (kind, decompose, vertical coord, wind mode,
         // time-mode, compare-mode). Each uses a data-attribute to identify
@@ -6329,6 +6582,10 @@ class GlobeApp {
         check('toggle-coastlines', s.showCoastlines);
         check('toggle-graticule',  s.showGraticule);
         check('toggle-contours',   s.showContours);
+        check('toggle-filled',     s.filledContours);
+        check('toggle-relief',     s.showRelief);
+        check('toggle-ground',     s.showGround);
+        this._syncFlowUI();
         // Contour-overlay row visibility + dropdown selection.
         const cofRow = document.getElementById('contour-field-row');
         if (cofRow) cofRow.hidden = !s.showContours;
@@ -6416,7 +6673,10 @@ class GlobeApp {
         if (tgl) {
             tgl.querySelectorAll('button').forEach((btn) => {
                 btn.classList.toggle('active', btn.dataset.coord === this.state.vCoord);
-                btn.disabled = (btn.dataset.coord === 'pressure' && isThetaOnly(this.state.field));
+                btn.disabled = btn.dataset.coord === 'pressure'
+                    ? isThetaOnly(this.state.field) : isPressureOnly(this.state.field);
+                btn.title = btn.disabled
+                    ? `${meta.name} is ${btn.dataset.coord === 'pressure' ? 'an isentropic' : 'a pressure-level'} field here.` : '';
             });
         }
     }
@@ -6429,7 +6689,7 @@ class GlobeApp {
         // Use the effective cmap from the decomposition so the colorbar
         // matches the painted globe (forced to RdBu_r in eddy/anomaly).
         const effCmap = field.effCmap || this.state.cmap;
-        if (cb) fillColorbar(cb, effCmap);
+        if (cb) fillColorbar(cb, effCmap, field.band ? { vmin: field.vmin, vmax: field.vmax, band: field.band } : null);
         renderColorbarTicks(document.getElementById('cb-tickrow'), field.vmin, field.vmax);
         const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
         // cb-min / cb-max are now <input>s — write to .value (skip when the
@@ -6518,32 +6778,133 @@ class GlobeApp {
 
     // ── render loop ──────────────────────────────────────────────────
     animate() {
+        // Anything the user does may change the picture in ways the loop can't
+        // see (an arc being drawn, a panel resized).
+        for (const ev of ['pointerdown', 'pointermove', 'wheel', 'keydown', 'resize']) {
+            window.addEventListener(ev, () => this.wake(), { passive: true });
+        }
         const tick = () => {
-            this.controls.update();
-            if (this.state.windMode === 'particles' && this.particles
-                && !this._interactingControls) this.particles.step();
-            // Lagrangian parcels only step when there are active ones and
-            // when the globe is the active view.
-            if (this.state.viewMode === 'globe' &&
-                this.parcels && this.parcels.hasActive()) {
-                this.parcels.step(this.state.month);
-            }
-            // Diurnal spin on the mini-Earth in orbit mode — purely cosmetic
-            // (the data is monthly climatology, so there's no "real" time of
-            // day), but the rotation sells the "this is a planet" effect.
-            if (this.state.viewMode === 'orbit' && this.orbit) {
-                this.spinAngle = (this.spinAngle + 0.012) % (Math.PI * 2);
-                this.orbit.update(this.state.month, this.spinAngle, this.camera);
-            }
-            this.renderer.render(this.scene, this.camera);
-            // Reposition swipe-compare period labels every frame so they
-            // track camera zoom / central-meridian shift / divider drag.
-            // No-op when compare is off (early return inside the helper).
-            if (this.state.compareMode) this.updateCompareLabels();
             requestAnimationFrame(tick);
+            this.frame(performance.now());
         };
         tick();
     }
+
+    /** Draw for at least the next `ms` milliseconds. With no particles and
+     *  nothing moving the globe is a still picture, and redrawing it 60 times
+     *  a second only heats the laptop. */
+    wake(ms = 400) { this._awakeUntil = Math.max(this._awakeUntil || 0, performance.now() + ms); }
+
+    /** One pass of the loop: refresh what new tiles changed, advance what
+     *  moves, and draw if anything did. */
+    frame(now) {
+        this._flushRefresh(now);
+        const s = this.state;
+        let live = this.controls.update();
+        if (s.windMode === 'particles' && this.particles
+            && s.viewMode !== 'orbit' && !this._interactingControls) {
+            this.particles.step(now);
+            live = true;
+        }
+        for (const layer of [this.fieldLayer, this.refLayer, this.contours]) live = layer.step(now) || live;
+        // Lagrangian parcels only step when there are active ones and
+        // when the globe is the active view.
+        if (s.viewMode === 'globe' && this.parcels && this.parcels.hasActive()) {
+            this.parcels.step(s.month);
+            live = true;
+        }
+        // Diurnal spin on the mini-Earth in orbit mode — purely cosmetic
+        // (the data is monthly climatology, so there's no "real" time of
+        // day), but the rotation sells the "this is a planet" effect.
+        if (s.viewMode === 'orbit' && this.orbit) {
+            this.spinAngle = (this.spinAngle + 0.012) % (Math.PI * 2);
+            this.orbit.update(s.month, this.spinAngle, this.camera);
+            live = true;
+        }
+        if (!live && now > (this._awakeUntil || 0)) { this._pace = null; return false; }
+        if (this.volume?.object.visible) {
+            // Coarser while the camera moves or a month blends in.
+            const moving = this._interactingControls || this.volume.blending || now < (this._volCoarse || 0);
+            if (this._interactingControls) this._volCoarse = now + 180;
+            if (moving) this.wake(260);
+            if (this.volume.render(this.renderer, this.camera, this.globeGroup, now, moving && !this.gifBusy ? 0.5 : 0.8)) this.wake();
+        }
+        this.renderer.render(this.scene, this.camera);
+        // Reposition swipe-compare period labels every frame so they
+        // track camera zoom / central-meridian shift / divider drag.
+        if (s.compareMode) this.updateCompareLabels();
+        this._keepPace(now);
+        return true;
+    }
+
+    /** Give up some resolution, then some particles, on a machine that can't
+     *  hold ~40 frames a second. Judged on the median of 45 frames, so one
+     *  slow tile decode doesn't count. Frames can also come slowly because
+     *  the browser paces them (low-power mode, a covered window): a step that
+     *  doesn't make them come faster is taken back, and that ends it. */
+    _keepPace(now) {
+        const p = (this._pace ??= { last: now, dt: [] });
+        const dt = now - p.last;
+        p.last = now;
+        if (dt > 0 && dt < 250) p.dt.push(dt);          // longer: a hidden tab
+        if (p.dt.length < 45) return;
+        const med = p.dt.sort((a, b) => a - b)[22];
+        p.dt = [];
+        if (document.hidden || this.gifBusy || this._paceSettled) return;
+        const setRatio = (r) => { this.renderer.setPixelRatio(r); this.onResize(); };
+        const step = this._paceStep;
+        this._paceStep = null;
+        if (step && med > step.med * 0.88) {
+            if (step.ratio) setRatio(step.ratio);
+            else this.particles.count = step.count;
+            this._paceSettled = true;
+            return;
+        }
+        if (med < 26) return;
+        const ratio = this.renderer.getPixelRatio();
+        if (ratio > 1.01) {
+            this._paceStep = { med, ratio };
+            setRatio(Math.max(1, ratio - 0.35));
+        } else if (this.particles?.count > 5000) {
+            this._paceStep = { med, count: this.particles.count };
+            this.particles.count *= 0.7;
+        }
+    }
+
+    /** Ask for a repaint of 'field', 'xs' or 'lorenz' because one of its
+     *  tiles landed. A level stack arrives as dozens of tiles within a few
+     *  frames: each asks, and one repaint answers them all. */
+    _queueRefresh(what) {
+        (this._stale ??= new Set()).add(what);
+        // A hidden tab gets no animation frames; let the work happen anyway.
+        this._staleTimer ??= setTimeout(() => this._flushRefresh(performance.now()), 300);
+    }
+
+    _flushRefresh(now) {
+        const q = this._stale;
+        if (!q?.size) return;
+        clearTimeout(this._staleTimer); this._staleTimer = null;
+        if (q.delete('field')) this.updateField();
+        // The panels read whole level stacks: at most ~7 redraws a second.
+        if (q.size && now - (this._panelsAt || 0) > 140) {
+            this._panelsAt = now;
+            if (q.delete('xs')) this.updateXSection();
+            if (q.delete('lorenz')) this.updateLorenz();
+            if (q.delete('vol')) this.updateVolume();
+        }
+        if (q.size) this._staleTimer ??= setTimeout(() => this._flushRefresh(performance.now()), 160);
+        this.wake();
+    }
+}
+
+/** Step of the filled contours: the field's contour interval, or a round
+ *  number giving about a dozen colours where that has too few or too many. */
+function bandInterval(interval, vmin, vmax) {
+    const span = vmax - vmin;
+    if (!(span > 0)) return 0;
+    if (interval && span / interval >= 6 && span / interval <= 24) return interval;
+    const raw = span / 12, e = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / e;
+    return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * e;
 }
 
 function fmtValue(v) {
@@ -6583,4 +6944,8 @@ function renderColorbarTicks(row, vmin, vmax) {
 }
 
 const mount = document.getElementById('globe-mount');
-if (mount) new GlobeApp(mount);
+if (mount) {
+    const app = new GlobeApp(mount);
+    // Handle for the browser console while developing.
+    if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) window.__atlas = app;
+}

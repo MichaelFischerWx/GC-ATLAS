@@ -110,6 +110,11 @@ export function sample(name, t) {
 // Fill colour for NaN cells (e.g. SST over land): near-black with a faint
 // emerald tint to match the site chrome. Coastlines / contours overlay this.
 const NAN_R = 18, NAN_G = 26, NAN_B = 22;
+export const NAN_RGB = [NAN_R / 255, NAN_G / 255, NAN_B / 255];
+
+/** The colormap's 11 stops, [r, g, b] in 0…1 (sRGB) — for the shaders, which
+ *  interpolate between them exactly as sample() does. */
+export function lutStops(name) { return LUT[name] ?? LUT.viridis; }
 
 /** Fill a Uint8ClampedArray (ImageData.data) from a Float32 field. NaN-safe:
  *  non-finite samples render as the dark "no-data" colour. */
@@ -139,13 +144,20 @@ export function fillRGBA(rgba, values, { vmin, vmax, cmap = 'viridis' } = {}) {
     }
 }
 
-/** Paint a horizontal colorbar into a canvas. */
-export function fillColorbar(canvas, cmap) {
+/** Paint a horizontal colorbar into a canvas; `bands` = { vmin, vmax, band }
+ *  draws the steps of the filled contours (field_layer.js) instead of a ramp. */
+export function fillColorbar(canvas, cmap, bands = null) {
     const ctx = canvas.getContext('2d');
     const w = canvas.width, h = canvas.height;
     const img = ctx.createImageData(w, h);
     for (let x = 0; x < w; x++) {
-        const t = w === 1 ? 0 : x / (w - 1);
+        let t = w === 1 ? 0 : x / (w - 1);
+        if (bands) {
+            const span = bands.vmax - bands.vmin;
+            const v = bands.vmin + Math.min(t, 0.9999) * span;
+            t = ((Math.floor(v / bands.band) + 0.5) * bands.band - bands.vmin) / span;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+        }
         const [r, g, b] = sample(cmap, t);
         for (let y = 0; y < h; y++) {
             const k = (y * w + x) * 4;

@@ -12,6 +12,7 @@
 //
 // Output is a Blob the caller downloads as a .gif.
 
+import { STRUCTURES, isoPair } from './structures.js';
 import { GIFEncoder, quantize, applyPalette } from 'https://unpkg.com/gifenc@1.0.3/dist/gifenc.esm.js';
 import { FIELDS } from './data.js';
 import { windowYearsLabel } from './era5.js';
@@ -56,6 +57,12 @@ export class GifExporter {
             title += ' · ±1σ';
         } else if (s.decompose && s.decompose !== 'total') {
             title += ` · ${s.decompose}`;
+        }
+        // The 3-D view shows a structure, not the picker's field.
+        const S = s.viewMode === 'globe' ? STRUCTURES[s.vol] : null;
+        if (S) {
+            const iso = isoPair(S, s.volIso ?? S.iso).filter((v) => v != null);
+            title = `${S.label} · ${S.kind === 'signed' ? '±' + iso[0] : iso.join(' and ')} ${S.units}`;
         }
 
         // Seasonal 3-month centered mean → DJF / JJA / NDJ label instead
@@ -106,6 +113,7 @@ export class GifExporter {
                 subParts.push(`vs ${s.referencePeriod}`);
             }
         }
+        if (S) subParts.push(`height ×${s.volExag}`);
         return { title, sub: subParts.join(' · ') };
     }
 
@@ -247,7 +255,18 @@ export class GifExporter {
     }
 
     /** Capture mode = 'animated': N frames at `fps` over `durationMs`. */
-    async captureAnimated({ durationMs = 5000, fps = DEFAULT_FPS, onProgress } = {}) {
+    async captureAnimated(opts)   { return this._busy(() => this._captureAnimated(opts)); }
+    async captureSwipeSweep(opts) { return this._busy(() => this._captureSwipeSweep(opts)); }
+    async captureAnnual(opts)     { return this._busy(() => this._captureAnnual(opts)); }
+
+    /** While frames are grabbed the globe switches months at once instead of
+     *  blending between them, and keeps its resolution (globe.js gifBusy). */
+    async _busy(run) {
+        this.app.gifBusy = true;
+        try { return await run(); } finally { this.app.gifBusy = false; }
+    }
+
+    async _captureAnimated({ durationMs = 5000, fps = DEFAULT_FPS, onProgress } = {}) {
         const nFrames = Math.max(2, Math.round(durationMs * fps / 1000));
         const perFrameMs = 1000 / fps;
         const imgs = [];
@@ -264,7 +283,7 @@ export class GifExporter {
      *  Requires compareMode=true + map view. The divider slides W → E,
      *  exposing more of the right-half (reference period / year) as it
      *  advances. Restores the original split at the end. */
-    async captureSwipeSweep({ frameDelayMs = 120, nFrames = 36, onProgress } = {}) {
+    async _captureSwipeSweep({ frameDelayMs = 120, nFrames = 36, onProgress } = {}) {
         const app = this.app;
         if (!app.state.compareMode || app.state.viewMode !== 'map') {
             throw new Error('Compare swipe sweep requires Map view with Compare enabled.');
@@ -302,7 +321,7 @@ export class GifExporter {
 
     /** Capture mode = 'annual': step months 1..12 and capture one frame per
      *  month. Waits up to 3 s per month for tiles to finish loading. */
-    async captureAnnual({ frameDelayMs = 220, onProgress } = {}) {
+    async _captureAnnual({ frameDelayMs = 220, onProgress } = {}) {
         const priorMonth = this.app.state.month;
         const priorAnnual = !!this.app.state.annual;   // stepping months leaves it
         const imgs = [];
