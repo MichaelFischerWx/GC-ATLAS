@@ -6,6 +6,8 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { fillRGBA, fillColorbar, COLORMAPS, meanLuminance,
          SRGB_TO_LINEAR, inkWeight } from './colormap.js';
@@ -44,7 +46,7 @@ import { FieldPicker } from './field_picker.js';
 import { FIELD_HINTS } from './field_hints.js';
 import { FIELD_GROUPS, PANELS } from './field_groups.js';
 import { encodeStateToHash, decodeHashToPatch, writeHashDebounced } from './url_state.js';
-import { computeSeries as tsComputeSeries, renderSeries as tsRenderSeries, hoverLookup as tsHoverLookup, bboxLabel as tsBboxLabel, seriesToCSV as tsSeriesToCSV, MONTH_NAMES as TS_MONTH_NAMES } from './timeseries.js';
+import { computeSeries as tsComputeSeries, renderSeries as tsRenderSeries, hoverLookup as tsHoverLookup, bboxLabel as tsBboxLabel, isFullCircle as tsIsFullCircle, seriesToCSV as tsSeriesToCSV, MONTH_NAMES as TS_MONTH_NAMES } from './timeseries.js';
 import { CLIMO_WINDOWS, bestClimoFor, groupEventsByClimo } from './climo_windows.js';
 
 const PLAY_INTERVAL_MS = 900;
@@ -1515,6 +1517,7 @@ class GlobeApp {
             // to the map instead of sliding with the cursor.
             if (this.particles) this.particles.onProjectionChanged();
             if (this.barbs)     this.barbs.rebuild('map');
+            this._refreshTimeseriesRegionOverlay();
         }
     }
 
@@ -2092,6 +2095,7 @@ class GlobeApp {
 
         this.placeCoastlines();
         this.rebuildGraticule();
+        if (mode === 'map') this._refreshTimeseriesRegionOverlay();
 
         // Wind overlays + contour labels only attach to globe or map groups;
         // in orbit mode they're hidden (orbit view is too zoomed-out for them
@@ -2511,10 +2515,7 @@ class GlobeApp {
                         this._enterTimeseriesPicking();
                     } else {
                         this._prefetchTimeseriesTiles();
-                        this._drawTimeseriesRegionOverlay(
-                            { lat: r.latMin, lon: r.lonMin },
-                            { lat: r.latMax, lon: r.lonMax },
-                        );
+                        this._drawTimeseriesRegionOverlay(r);
                         const lbl = document.getElementById('ts-region-label');
                         if (lbl) lbl.textContent = tsBboxLabel(r);
                         this.renderTimeseries();
@@ -5315,14 +5316,13 @@ class GlobeApp {
                 latMin: Math.min(lat1, lat2),
                 latMax: Math.max(lat1, lat2),
                 lonMin: lon1,
-                lonMax: lon2,   // east-of-west; lon1 > lon2 wraps the dateline
+                // East-of-west: lon1 > lon2 wraps the dateline, and edges a
+                // full turn apart (−180 → 180, 0 → 360) take every longitude.
+                lonMax: lon2,
             };
             if (region.latMax - region.latMin < 0.4) return;
             this.setState({ timeseriesRegion: region });
-            this._drawTimeseriesRegionOverlay(
-                { lat: region.latMin, lon: region.lonMin },
-                { lat: region.latMax, lon: region.lonMax },
-            );
+            this._drawTimeseriesRegionOverlay(region);
             const lbl = document.getElementById('ts-region-label');
             if (lbl) lbl.textContent = tsBboxLabel(region);
         };
@@ -6142,6 +6142,21 @@ class GlobeApp {
             if (lat < -90 || lat > 90) return null;
             return { lat, lon };
         };
+        // Region spanned by a drag from map point a to b. The west edge is
+        // the one further left on the map, whichever way the pointer moved,
+        // so a right-to-left drag selects the box drawn, not its complement
+        // (areaMean reads lonMin > lonMax as a wrap). That happens only
+        // when the box spans the dateline on a recentred map.
+        const mapX = (lon) => ((lon - this.state.mapCenterLon + 180) % 360 + 360) % 360 - 180;
+        const dragRegion = (a, b) => {
+            const [w, e] = mapX(a.lon) <= mapX(b.lon) ? [a, b] : [b, a];
+            return {
+                latMin: Math.min(a.lat, b.lat),
+                latMax: Math.max(a.lat, b.lat),
+                lonMin: w.lon,
+                lonMax: e.lon,
+            };
+        };
         el.addEventListener('pointerdown', (e) => {
             if (!this._tsPicking) return;
             const p = mapPoint(e);
@@ -6156,26 +6171,19 @@ class GlobeApp {
             const p = mapPoint(e);
             if (!p) return;
             this._tsPickCurrent = p;
-            this._drawTimeseriesRegionOverlay(this._tsPickStart, p);
+            this._drawTimeseriesRegionOverlay(dragRegion(this._tsPickStart, p));
         }, true);
         el.addEventListener('pointerup', (e) => {
             if (!this._tsPicking || !this._tsPickStart) return;
             const p = mapPoint(e) || this._tsPickCurrent;
             if (p) {
-                const region = {
-                    latMin: Math.min(this._tsPickStart.lat, p.lat),
-                    latMax: Math.max(this._tsPickStart.lat, p.lat),
-                    lonMin: this._tsPickStart.lon,
-                    lonMax: p.lon,
-                };
-                // Degenerate box guard — require at least ~0.5° span either way.
+                const region = dragRegion(this._tsPickStart, p);
+                // Degenerate box guard — require at least ~0.5° span either
+                // way (east from lonMin, so a box across the dateline counts).
                 if (Math.abs(region.latMax - region.latMin) > 0.4
-                    && Math.abs(region.lonMax - region.lonMin) > 0.4) {
+                    && ((region.lonMax - region.lonMin) % 360 + 360) % 360 > 0.4) {
                     this.setState({ timeseriesRegion: region });
-                    this._drawTimeseriesRegionOverlay(
-                        { lat: region.latMin, lon: region.lonMin },
-                        { lat: region.latMax, lon: region.lonMax },
-                    );
+                    this._drawTimeseriesRegionOverlay(region);
                     const lbl = document.getElementById('ts-region-label');
                     if (lbl) lbl.textContent = tsBboxLabel(region);
                 }
@@ -6187,13 +6195,12 @@ class GlobeApp {
         }, true);
     }
 
-    _drawTimeseriesRegionOverlay(a, b) {
-        // Simple rectangle in mapGroup at z slightly above the map plane so
-        // it doesn't z-fight. Rebuilt on each call. Globe-view visualization
+    _drawTimeseriesRegionOverlay(region) {
+        // Box outline in mapGroup at z slightly above the map plane so it
+        // doesn't z-fight. Rebuilt on each call. Globe-view visualization
         // is deferred — users pick on the map which is the v1 scope.
         if (this.state.viewMode !== 'map') return;
         if (!this._tsRegionLine) {
-            const geom = new LineGeometry();
             const mat = new LineMaterial({
                 color: 0x4fd1a5,
                 linewidth: 2.0,
@@ -6202,29 +6209,49 @@ class GlobeApp {
                 opacity: 0.85,
             });
             mat.resolution.set(window.innerWidth, window.innerHeight);
-            this._tsRegionLine = new Line2(geom, mat);
+            // Separate segments, not a polyline: a box that wraps across
+            // the map's edge is drawn in two pieces.
+            this._tsRegionLine = new LineSegments2(new LineSegmentsGeometry(), mat);
             this._tsRegionLine.renderOrder = 10;
             this.mapGroup.add(this._tsRegionLine);
         }
-        // Convert (lat, lon) back to map-plane coordinates. Reverse of
-        // mapPoint: lon' = lon - mapCenterLon (shortest wrap), x = lon' / (360/MAP_W).
-        const mc = this.state.mapCenterLon;
-        const wrap = (lon) => {
-            let d = lon - mc;
-            d = ((d + 180) % 360 + 360) % 360 - 180;
-            return d;
-        };
-        const xA = wrap(a.lon) / (360 / MAP_W);
-        const xB = wrap(b.lon) / (360 / MAP_W);
-        const yA = a.lat / (180 / MAP_H);
-        const yB = b.lat / (180 / MAP_H);
-        const z = 0.0013;
-        const pts = [
-            xA, yA, z,  xB, yA, z,  xB, yB, z,  xA, yB, z,  xA, yA, z,
-        ];
-        this._tsRegionLine.geometry.setPositions(pts);
-        this._tsRegionLine.computeLineDistances();
+        // Map-plane x is the longitude offset from mapCenterLon (reverse of
+        // mapPoint), x = offset / (360/MAP_W). The box runs east from lonMin
+        // to lonMax (as areaMean reads it), so its east edge can pass the
+        // map's right edge; the rest continues from the left edge, with no
+        // side drawn along either map edge. A full-circle box is a latitude
+        // band: top and bottom lines only.
+        const kx = MAP_W / 360, ky = MAP_H / 180, z = 0.0013;
+        const yS = region.latMin * ky, yN = region.latMax * ky;
+        const segs = [];
+        const band = (x0, x1) => segs.push(
+            x0 * kx, yS, z,  x1 * kx, yS, z,
+            x0 * kx, yN, z,  x1 * kx, yN, z);
+        const side = (x) => segs.push(x * kx, yS, z,  x * kx, yN, z);
+        if (tsIsFullCircle(region)) {
+            band(-180, 180);
+        } else {
+            const xW = ((region.lonMin - this.state.mapCenterLon + 180) % 360 + 360) % 360 - 180;
+            const xE = xW + ((region.lonMax - region.lonMin) % 360 + 360) % 360;
+            if (xE <= 180 + 1e-9) {
+                band(xW, xE);
+                side(xW); side(xE);
+            } else {
+                band(xW, 180); band(-180, xE - 360);
+                side(xW); side(xE - 360);
+            }
+        }
+        this._tsRegionLine.geometry.dispose();
+        this._tsRegionLine.geometry = new LineSegmentsGeometry().setPositions(segs);
         this._tsRegionLine.visible = true;
+    }
+
+    // The box sits at map-plane x, which depends on mapCenterLon, and is only
+    // drawn in map view: redraw the committed box after a pan or on entering
+    // map view (e.g. bounds typed in globe view).
+    _refreshTimeseriesRegionOverlay() {
+        const r = this.state.timeseriesRegion;
+        if (r && this.state.showTimeseries && !this._tsPickStart) this._drawTimeseriesRegionOverlay(r);
     }
 
     _prefetchTimeseriesTiles() {

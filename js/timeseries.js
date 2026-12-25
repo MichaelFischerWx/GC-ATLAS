@@ -13,6 +13,13 @@ import { GRID } from './data.js';
 
 const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
+/** True when the bbox covers every longitude. Edges typed a full turn
+ *  apart (−180 → 180, 0 → 360) normalize to the same meridian, so this
+ *  tests the raw width; any wrapping logic would see a zero-width box. */
+export function isFullCircle(bbox) {
+    return Math.abs(bbox.lonMax - bbox.lonMin) >= 360;
+}
+
 /** Cosine-latitude area-weighted mean of `values` inside a lat-lon bbox.
  *  bbox.lonMin may exceed lonMax when the region wraps the dateline —
  *  ((lon + 180) % 360 + 360) % 360 - 180 normalizes to [-180, 180).
@@ -21,6 +28,7 @@ export function areaMean(values, nlat, nlon, lats, lons, bbox) {
     const latLo = Math.min(bbox.latMin, bbox.latMax);
     const latHi = Math.max(bbox.latMin, bbox.latMax);
     const norm = (lon) => ((lon + 180) % 360 + 360) % 360 - 180;
+    const full = isFullCircle(bbox);
     const lonA = norm(bbox.lonMin);
     const lonB = norm(bbox.lonMax);
     // When lonA > lonB the user-drawn box wraps the dateline. In that case
@@ -35,8 +43,8 @@ export function areaMean(values, nlat, nlon, lats, lons, bbox) {
         const rowOff = i * nlon;
         for (let j = 0; j < nlon; j++) {
             const lon = norm(lons[j]);
-            const inLon = wraps ? (lon >= lonA || lon <= lonB)
-                                : (lon >= lonA && lon <= lonB);
+            const inLon = full || (wraps ? (lon >= lonA || lon <= lonB)
+                                         : (lon >= lonA && lon <= lonB));
             if (!inLon) continue;
             const v = values[rowOff + j];
             if (!Number.isFinite(v)) continue;
@@ -260,7 +268,8 @@ export function hoverLookup(hctx, series, mx, my) {
     return { point: best, xOnPlot, yOnPlot };
 }
 
-/** Human-readable bbox label: "10°S–10°N, 170°W–120°W". */
+/** Human-readable bbox label: "10°S–10°N, 170°W–120°W", or
+ *  "60°N–90°N, all longitudes" for a box that goes all the way round. */
 export function bboxLabel(bbox) {
     const latS = (v) => {
         const a = Math.abs(Math.round(v));
@@ -276,7 +285,14 @@ export function bboxLabel(bbox) {
     };
     const latA = Math.min(bbox.latMin, bbox.latMax);
     const latB = Math.max(bbox.latMin, bbox.latMax);
-    return `${latS(latA)}–${latS(latB)}, ${lonS(bbox.lonMin)}–${lonS(bbox.lonMax)}`;
+    // Rounded to whole degrees, a box that wraps (nearly) all the way round
+    // prints the same meridian at both ends ("180°–180°", "0°–0°"), which
+    // reads as a single meridian; spell it out instead.
+    const lonW = lonS(bbox.lonMin), lonE = lonS(bbox.lonMax);
+    const span = ((bbox.lonMax - bbox.lonMin) % 360 + 360) % 360;
+    const lonPart = isFullCircle(bbox) || (lonW === lonE && span > 180)
+        ? 'all longitudes' : `${lonW}–${lonE}`;
+    return `${latS(latA)}–${latS(latB)}, ${lonPart}`;
 }
 
 /** CSV download payload — year, month, value per row. */
