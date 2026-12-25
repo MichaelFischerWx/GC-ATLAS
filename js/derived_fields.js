@@ -206,7 +206,7 @@ export const RECIPES = {
 const SUBMONTHLY = 'Sub-monthly transients: 6-hourly departures from each month’s own mean, averaged over the climatology. The mean diurnal cycle is included.';
 const BANDPASS = 'Band-passed at 2–8 days (Lanczos filter, 6-hourly data), so it keeps the synoptic systems and drops blocking and other slow variability.';
 const STAT_NOTE = 'Departures from the zonal mean of each month’s mean fields, over the air above ground. Seasons and the annual mean average the monthly values. Zonal mean gives the bracketed flux.';
-const ALL_NOTE = 'Stationary part from the monthly-mean fields plus the sub-monthly transients. Its zonal mean is the total eddy flux.';
+const ALL_NOTE = 'Stationary part from the monthly-mean fields plus the sub-monthly transients. Year-to-year changes in the monthly means are in neither part: a few percent of the zonal-mean flux in winter, up to about 15 % in summer.';
 
 const tr = (o) => ({ type: 'pl', levels: TRANSIENT_LEVELS, pressureOnly: true, note: SUBMONTHLY, ...o });
 const rec = (o) => ({ derived: true, recipe: true, ...o });
