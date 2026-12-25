@@ -17,10 +17,20 @@
 //     SE   ∮∫ [v*s*] dp/g     v, T, z, q on the pressure levels — the same
 //                             [·] / * split the H and Q budgets use, here
 //                             mass-weighted and masked below ground
-//     TE   ≈ F_A − (MMC + SE)  everything the monthly means miss: sub-monthly
-//                             eddies, plus interannual covariance and the
-//                             error of 12–14 pressure levels against 137 model
-//                             levels (so: trust it where it is large).
+//     XT   what ERA5's total-energy flux holds beyond s (≤ 0.5 PW):
+//          kinetic energy, ∮ viken a cosφ dλ, along the jets; and the extra
+//          sensible heat of water vapour, (c_pv − c_pd) ∮∫ vqT dp/g, because
+//          ERA5's heat flux uses the c_p of moist air. (Over the ocean,
+//          vithen minus the column of c_pd·(v̄T̄ + v'T') regresses on the
+//          vapour flux with a slope of 2.0–2.5×10⁵ J/kg; (c_pv − c_pd) T is
+//          2.4×10⁵, and a dry c_p would give 0.)
+//     TE   ≈ F_A − XT − (MMC + SE)  the eddies' v's': everything the monthly
+//                             means miss, i.e. sub-monthly eddies, plus
+//                             interannual covariance and the error of 12–14
+//                             pressure levels against 137 model levels (so:
+//                             trust it where it is large). With XT left
+//                             inside, TE was ~10 % above the column of the
+//                             6-hourly covariances (docs/verification c29).
 //
 // Moisture: the same with q in place of s (kg s⁻¹, shown as L_v·F in PW), and
 // the transport implied by the surface E − P − ∂(TCWV)/∂t south of φ in place
@@ -48,6 +58,7 @@ import { sourceMonth, sourceKey, sourceWindow, sourceLevels } from './diag_sourc
 const A_EARTH = 6.371e6;
 const G       = 9.80665;
 const CP      = 1004;              // J kg⁻¹ K⁻¹ (as in h_budget.js)
+const CPV_CPD = 841;               // J kg⁻¹ K⁻¹: c_pv − c_pd = 4 R_v − 3.5 R_d, ERA5's constants
 const L_V     = 2.501e6;           // J kg⁻¹
 const D2R     = Math.PI / 180;
 const DAY     = 86400;
@@ -55,7 +66,7 @@ const MONTH_SEC = 365.2425 / 12 * DAY;
 const PW      = 1e15;
 
 // era5.js converts these at load; undo it to work in SI.
-const GW_PER_M    = 1e9;           // vitoen: W m⁻¹ → displayed in 10⁹ W m⁻¹
+const GW_PER_M    = 1e9;           // vitoen, viken: W m⁻¹ → displayed in 10⁹ W m⁻¹
 const KT_PER_M_S  = 1e3;           // viman:  kg m⁻¹ s⁻¹ → displayed in 10³ kg m⁻¹ s⁻¹
 const HPA         = 100;           // sp: Pa → hPa
 const Q_TO_SI     = 1e-3;          // q: kg/kg → g/kg
@@ -66,12 +77,12 @@ const Q_TO_SI     = 1e-3;          // q: kg/kg → g/kg
  *  storage tendencies. */
 export const TRANSPORT_INGREDIENTS = {
     pl: ['v', 't', 'z', 'q'],
-    sl: ['tsr', 'ttr', 'vitoen', 'viman', 'viwvn', 'sp', 'tcwv', 'slhf', 'tp'],
+    sl: ['tsr', 'ttr', 'vitoen', 'viken', 'viman', 'viwvn', 'sp', 'tcwv', 'slhf', 'tp'],
     extraLevels: true,
 };
 // Single-level tiles that only exist once the energy-transport pipeline has
 // run for a tree (configs/era5_variables.yaml, 2026-10).
-const NEW_SL = ['tsr', 'vitoen', 'viman', 'viwvn'];
+const NEW_SL = ['tsr', 'vitoen', 'viken', 'viman', 'viwvn'];
 
 const { nlat: NLAT, nlon: NLON } = GRID;
 const DLAM = 2 * Math.PI / NLON;
@@ -137,7 +148,8 @@ function rowsOf(tile, f = null) {
 
 /** Monthly-mean flow on pressure levels, per latitude row: the resolved
  *  column fluxes ∮∫ v·s dp/g and ∮∫ v·q dp/g, their mean-meridional parts,
- *  the net mass flux, and the cross-section means Ē and q̄.
+ *  the net mass flux, the cross-section means Ē and q̄, and for the vapour's
+ *  own sensible heat ∮∫ v·qT dp/g, the mean of qT, and the vapour's mean T.
  *
  *  Vertical quadrature: level k of `levels` (hPa) stands for the layer
  *  between the midpoints to its neighbours. Levels below the surface get no
@@ -151,11 +163,12 @@ function pressureLevelFluxes(V, T, Z, Q, SP, levels) {
     const mmcS = new Float64Array(NLAT), mmcQ = new Float64Array(NLAT);
     const mRes = new Float64Array(NLAT);
     const eBar = new Float64Array(NLAT), qBar = new Float64Array(NLAT);
+    const resQT = new Float64Array(NLAT), qtBar = new Float64Array(NLAT), tVap = new Float64Array(NLAT);
     const Wk = new Float64Array(NLEV), Vk = new Float64Array(NLEV);
     const Sk = new Float64Array(NLEV), Qk = new Float64Array(NLEV);
     for (let i = 0; i < NLAT; i++) {
         Wk.fill(0); Vk.fill(0); Sk.fill(0); Qk.fill(0);
-        let sVS = 0, sVQ = 0, sV = 0, sS = 0, sQ = 0, sW = 0;
+        let sVS = 0, sVQ = 0, sV = 0, sS = 0, sQ = 0, sW = 0, sVQT = 0, sQT = 0;
         const off = i * NLON;
         for (let j = 0; j < NLON; j++) {
             const idx = off + j;
@@ -175,6 +188,7 @@ function pressureLevelFluxes(V, T, Z, Q, SP, levels) {
                 Wk[k] += w; Vk[k] += w * v; Sk[k] += w * s; Qk[k] += w * q;
                 sVS += w * v * s; sVQ += w * v * q; sV += w * v;
                 sS += w * s; sQ += w * q; sW += w;
+                sVQT += w * v * q * t; sQT += w * q * t;
             }
         }
         let mS = 0, mQ = 0;
@@ -186,8 +200,11 @@ function pressureLevelFluxes(V, T, Z, Q, SP, levels) {
         mmcS[i] = mS * scale;  mmcQ[i] = mQ * scale;
         eBar[i] = sW > 0 ? sS / sW : NaN;
         qBar[i] = sW > 0 ? sQ / sW : NaN;
+        resQT[i] = sVQT * scale;
+        qtBar[i] = sW > 0 ? sQT / sW : 0;
+        tVap[i]  = sQ > 0 ? sQT / sQ : 0;
     }
-    return { resS, resQ, mmcS, mmcQ, mRes, eBar, qBar };
+    return { resS, resQ, mmcS, mmcQ, mRes, eBar, qBar, resQT, qtBar, tVap };
 }
 
 /** Centred climatological tendency (per second) of the per-area field
@@ -256,13 +273,14 @@ export function computeMonthTransport(month, get, climo = climoMonth, levels = L
     // Net northward dry-mass flux the budget requires: −∂/∂t (dry mass south of φ).
     const dryMass = impliedFromSouth(dryRows);
     const fRaw = zonalIntegral(sl.vitoen, GW_PER_M);
+    const ke   = zonalIntegral(sl.viken, GW_PER_M);
     const mRaw = zonalIntegral(sl.viman, KT_PER_M_S);
     const wRaw = zonalIntegral(sl.viwvn);
     const pl = pressureLevelFluxes(V, T, Z, Q, sl.sp, levels);
 
     const n = () => new Float64Array(NLAT);
     const e = { total: toa.transport, atmos: n(), atmosRaw: fRaw, ocean: n(),
-                mmc: n(), se: n(), te: n(), correction: n() };
+                mmc: n(), se: n(), te: n(), extra: n(), correction: n() };
     const m = { implied: sfcQ.transport, atmos: n(), atmosRaw: wRaw,
                 mmc: n(), se: n(), te: n(), correction: n() };
     const mTarget = n();
@@ -277,12 +295,15 @@ export function computeMonthTransport(month, get, climo = climoMonth, levels = L
         e.ocean[i] = e.total[i] - e.atmos[i];
         e.mmc[i]   = pl.mmcS[i] + dRes * (eb || 0);
         e.se[i]    = pl.resS[i] - pl.mmcS[i];
-        e.te[i]    = e.atmos[i] - e.mmc[i] - e.se[i];
         m.correction[i] = dVI * (qb || 0);
         m.atmos[i] = wRaw[i] + m.correction[i];
         m.mmc[i]   = pl.mmcQ[i] + dRes * (qb || 0);
         m.se[i]    = pl.resQ[i] - pl.mmcQ[i];
         m.te[i]    = m.atmos[i] - m.mmc[i] - m.se[i];
+        // Vapour's extra sensible heat: mean flow + the transient vapour flux
+        // at the vapour's mean temperature.
+        e.extra[i] = ke[i] + CPV_CPD * (pl.resQT[i] + dRes * pl.qtBar[i] + m.te[i] * pl.tVap[i]);
+        e.te[i]    = e.atmos[i] - e.extra[i] - e.mmc[i] - e.se[i];
     }
     return {
         energy: e, moisture: m,
@@ -333,6 +354,7 @@ const COLORS = {
     mmc:     '#B597F2',   // violet
     se:      '#E08A4D',   // clay
     te:      '#7DB3E8',   // sky
+    extra:   '#A39A8C',   // warm grey
 };
 
 function averaged(terms, pick) {
@@ -411,6 +433,7 @@ export function buildTransportView(month, { quantity = 'energy', average = 'mont
     add('mmc', 'mean merid. circ.', { width: 1.75, dash: [7, 3] });
     add('se',  'stationary eddies', { width: 1.75, dash: [2, 2.5] });
     add('te',  'transient (resid.)', { width: 1.75, dash: [7, 2, 2, 2] });
+    if (quantity === 'energy') add('extra', 'kinetic + vapour heat', { width: 1.25 });
 
     let absMax = 0;
     for (const s of series) {

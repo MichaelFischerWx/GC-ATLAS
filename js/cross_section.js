@@ -956,13 +956,14 @@ function drawLine(ctx, x0, y0, w, h, zm) {
     // whose curves fill that corner (northward transports) ask for the
     // top-left with zm.legendPos = 'tl'.
     if (zm.series && zm.series.length > 1) {
-        const fs = 11 * dpr;
+        const many = zm.series.length > 6;          // keep a long legend in the plot's upper half
+        const fs = (many ? 10 : 11) * dpr;
         ctx.font = `${fs}px 'DM Sans', system-ui, sans-serif`;
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'left';
-        const padPx = 8 * dpr;
+        const padPx = (many ? 6 : 8) * dpr;
         const swatch = 18 * dpr;
-        const lineH  = 15 * dpr;
+        const lineH  = (many ? 11.5 : 15) * dpr;
         // Measure widest label.
         let maxLabel = 0;
         for (const s of zm.series) maxLabel = Math.max(maxLabel, ctx.measureText(s.label).width);

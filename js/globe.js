@@ -4223,7 +4223,7 @@ class GlobeApp {
         const fmt = (v, d) => (Number.isFinite(v) ? v.toFixed(d) : '—');
         const lat = (v) => (Number.isFinite(v) ? `${Math.abs(v)}°${v >= 0 ? 'N' : 'S'}` : '—');
         const nMonths = t.months.length;
-        const resid = 'Transient = atmosphere − MMC − stationary eddies: a residual that also '
+        const resid = 'Transient = atmosphere − all the other parts: a residual that also '
             + 'absorbs the error of the pressure levels, so trust it where it is large.';
         let text;
         if (t.quantity === 'energy') {
