@@ -10,7 +10,8 @@
 //
 // In monthly-mean steady state ∂[M]/∂t ≈ 0, so we report the implied
 // surface torque as the residual = -(sum of the four computed terms).
-// Stationary eddies only — transients need daily data.
+// Stationary eddies only: the transient covariances of the climatologies
+// (group `transients`) are not added here.
 //
 // We expose the result in TWO display forms (toggle in the panel):
 //   form='u': ∂[u]/∂t = (1/(a cosφ)) ∂[M]/∂t in m/s/day  — most pedagogical

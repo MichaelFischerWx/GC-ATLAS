@@ -178,6 +178,10 @@ const SPEC = [
     ['xsAnom',             'xa',  v => v ? '1' : null, s => s === '1'],
     // ψ / budget sections: show the stratosphere (else 1000–100 hPa).
     ['xsStrat',            'xst', v => v ? '1' : null, s => s === '1'],
+    // EP-flux and Lorenz panels: all | stationary | transient eddies.
+    ['eddies',             'ed',
+        v => ({ stationary: 's', transient: 't' })[v] || null,
+        s => ({ a: 'all', s: 'stationary', t: 'transient' })[s]],
     // Meridional transport panel: energy | moisture, displayed month | annual mean.
     ['trQty',              'tq',  v => v === 'moisture' ? 'm' : null, s => s === 'm' ? 'moisture' : 'energy'],
     ['trAvg',              'ta',  v => v === 'annual' ? 'a' : null,   s => s === 'a' ? 'annual' : 'month'],

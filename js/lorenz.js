@@ -1,7 +1,8 @@
-// GC-ATLAS — Lorenz energy cycle (stationary-eddy form).
+// GC-ATLAS — Lorenz energy cycle.
 //
-// From the monthly-mean fields u, v, w (= ω in Pa/s), t we form four
-// reservoirs and four conversions on the global mass-weighted volume.
+// From the monthly-mean fields u, v, w (= ω in Pa/s), t, and the covariances
+// of the 6-hourly departures from them, we form four reservoirs and four
+// conversions on the global mass-weighted volume.
 // Definitions follow Peixoto & Oort (1974, 1992 textbook), with a reference
 // temperature profile T_ref(p) of one of two kinds (refType below): Lorenz's
 // (1955) minimum-PE state, the atmosphere's mass re-stratified by θ, or the
@@ -13,6 +14,21 @@
 //   T̂(φ, p) = [T] - T_ref       (zonal-mean departure from the reference)
 //   T*(λ, φ, p) = T - [T]         (stationary-eddy departure from the zonal mean)
 //   u*, v*, ω*  defined likewise.
+//
+// Eddies come in two parts (`eddies`), and every eddy term below is a sum of
+// covariances, so the parts add up:
+//
+//   stationary  ⟨a*b*⟩   as above, from the monthly-mean fields
+//   transient   ⟨a′b′⟩   departures of 6-hourly ERA5 from the month's own mean
+//                        (pipeline/build_transients.py), in place of ⟨a*b*⟩
+//   all         both: the "monthly evaluation" of Li et al. (2007)
+//
+// The transient tiles exist for the 30-year climatologies from 1961–1990 to
+// 1991–2020 and start at 50 hPa, so the transients' integrals run from there.
+// The year-to-year changes of the monthly means are in neither part. With the
+// transients, a season or an annual mean averages the monthly cycles.
+// ⟨v′ω′⟩ ∂[v]/∂p, ⟨v′²⟩ ∂[v]/∂y and the metric term −[v]⟨u′²⟩ tanφ/a of
+// C(K_E → K_M) are left out, as for the stationary eddies (NOTE_V).
 //
 // Reservoirs (J/m², mass-weighted vertical integral over the column):
 //   P_M = (R/2g) · ∫ T̂² / (γ · p) · dp · ⟨area⟩
@@ -72,12 +88,11 @@
 // puts T_ref at 300 hPa 2.8 K too cold on 12 levels (its slab runs 275–400
 // hPa), 1.0 K on 14.
 //
-// Stationary-eddy only — transient terms (covariances of high-frequency
-// departures from the monthly mean) require daily data and are out of scope.
 // Returns SI numbers; caller renders them in a schematic.
 
-import { sourceMonth, sourceLevels } from './diag_source.js';
+import { sourceMonth, sourceLevels, hasTransients, climoWindowMonths, TRANSIENT_TOP } from './diag_source.js';
 import { GRID } from './data.js';
+import { getActivePeriod } from './era5.js';
 
 const R_DRY = 287.04;
 const CP    = 1004;
@@ -90,7 +105,8 @@ const D2R   = Math.PI / 180;
  *  level (LEVELS, plus 400 and 600 hPa where the tree has them:
  *  diag_source.js sourceLevels), plus the surface pressure that says which
  *  of them are underground. */
-export const LORENZ_INGREDIENTS = { pl: ['u', 'v', 'w', 't'], sl: ['sp'], extraLevels: true };
+export const LORENZ_INGREDIENTS = { pl: ['u', 'v', 'w', 't'], sl: ['sp'], extraLevels: true,
+                                    transients: ['tptp', 'upup', 'vpvp', 'vptp', 'wptp', 'upvp', 'upwp'] };
 
 /** Layer edges (hPa) of levels P: level k stands for [edges[k], edges[k + 1]],
  *  half-way to its neighbours, from 10 hPa at the top to 1000 hPa — the
@@ -119,7 +135,9 @@ function layerEdges(P) {
  * Procedure:
  *   1. Collect (θ, w) for every above-ground (k, i, j), w ∝ cosφ_i × its
  *      layer's thickness (drop constant dλ, dφ, a², 1/g — we only need ratios).
- *   2. Sort descending by θ.
+ *   2. Put them in order of θ (bins of BIN_K, each keeping its mass and its
+ *      mass-weighted θ: the slab means come out as with a full sort, to
+ *      float precision, 20 times faster).
  *   3. Level k stands for the slab [edges[k], edges[k + 1]] of the sorted
  *      column (cut at its bottom). θ_r(P[k]) is the mass-weighted mean θ
  *      of that slab.
@@ -139,14 +157,14 @@ function layerEdges(P) {
  * `tiles` holds the T tile at each level P[k] and `sp` the surface pressure
  * (hPa), both already loaded by the caller.
  */
+const BIN_MIN = 150, BIN_K = 0.01, N_BINS = 125000;      // θ from 150 to 1400 K
+
 function lorenzReferenceState(tiles, sp, P) {
     const { nlat, nlon } = GRID;
     const N = P.length;
     const edges = layerEdges(P);
 
-    // Build flat (θ, w) arrays. cosφ < 1e-3 (poles) skipped — they carry no
-    // mass anyway. Rough size: 12 levels × 181 lats × 360 lons ≈ 780k entries
-    // less the ~6 % underground.
+    // cosφ < 1e-3 (poles) skipped — they carry no mass anyway.
     const cosArr = new Float32Array(nlat);
     let area = 0;                         // Σ cosφ over the columns sorted
     for (let i = 0; i < nlat; i++) {
@@ -165,23 +183,7 @@ function lorenzReferenceState(tiles, sp, P) {
         return bottom - edges[k];
     };
 
-    // Pre-count valid entries so we can use typed arrays (faster sort).
-    let nValid = 0;
-    for (let k = 0; k < N; k++) {
-        const tile = tiles[k];
-        for (let i = 0; i < nlat; i++) {
-            if (cosArr[i] < 1e-3) continue;
-            const row = i * nlon;
-            for (let j = 0; j < nlon; j++) {
-                if (Number.isFinite(tile[row + j]) && thickness(k, sp[row + j]) > 0) nValid++;
-            }
-        }
-    }
-    if (nValid === 0) return null;
-
-    const thetas  = new Float64Array(nValid);
-    const weights = new Float64Array(nValid);
-    let idx = 0;
+    const mass = new Float64Array(N_BINS), heat = new Float64Array(N_BINS);
     let totalW = 0;
     for (let k = 0; k < N; k++) {
         const tile = tiles[k];
@@ -195,45 +197,42 @@ function lorenzReferenceState(tiles, sp, P) {
                 if (!Number.isFinite(T)) continue;
                 const dp = thickness(k, sp[row + j]);
                 if (!(dp > 0)) continue;
-                thetas[idx]  = T * thetaFactor;
-                weights[idx] = c * dp;
-                idx++;
-                totalW += c * dp;
+                const theta = T * thetaFactor, w = c * dp;
+                const bin = Math.max(0, Math.min(N_BINS - 1, ((theta - BIN_MIN) / BIN_K) | 0));
+                mass[bin] += w;
+                heat[bin] += w * theta;
+                totalW += w;
             }
         }
     }
-
-    // Sort by θ descending. Build an index array so we sort in O(N log N)
-    // without copying the value/weight pairs around.
-    const order = new Uint32Array(nValid);
-    for (let i = 0; i < nValid; i++) order[i] = i;
-    order.sort((a, b) => thetas[b] - thetas[a]);
+    if (!(totalW > 0)) return null;
 
     // The sorted column holds totalW / area hPa of air below 10 hPa, so its
-    // bottom is the global-mean surface pressure. Walk down it slab by slab,
-    // averaging θ over each level's slab (parcels straddling a slab edge
-    // count with the part inside).
+    // bottom is the global-mean surface pressure. Walk down it from the
+    // highest θ, slab by slab, averaging θ over each level's slab (a bin
+    // straddling a slab edge counts with the part inside).
     const pBottom = edges[0] + totalW / area;
     const Tref = new Float32Array(N);
-    let cumW = 0;        // mass of the parcels above order[rank]
-    let rank = 0;
+    let bin = N_BINS - 1, above = 0;      // mass of the bins over `bin`
+    let last = NaN;                       // θ of the coldest bin so far
     for (let k = 0; k < N; k++) {
         const wTop = (Math.min(edges[k], pBottom) - edges[0]) * area;
         const wBot = (Math.min(edges[k + 1], pBottom) - edges[0]) * area;
-        while (rank < nValid && cumW + weights[order[rank]] <= wTop) {
-            cumW += weights[order[rank]];
-            rank++;
-        }
         let sTheta = 0, sW = 0;
-        for (let r = rank, c = cumW; r < nValid && c < wBot; r++) {
-            const w = weights[order[r]];
-            const inside = Math.min(c + w, wBot) - Math.max(c, wTop);
-            if (inside > 0) { sTheta += thetas[order[r]] * inside; sW += inside; }
-            c += w;
+        while (bin >= 0) {
+            const w = mass[bin];
+            if (w > 0) {
+                last = heat[bin] / w;
+                const inside = Math.min(above + w, wBot) - Math.max(above, wTop);
+                if (inside > 0) { sTheta += last * inside; sW += inside; }
+                if (above + w > wBot) break;          // the next slab takes the rest
+                above += w;
+            }
+            bin--;
         }
         // An empty slab (a level below the column's bottom) can't happen for
-        // a global mean p_s of ~986 hPa; fall back to the bottom parcel.
-        const theta_r = sW > 0 ? sTheta / sW : thetas[order[nValid - 1]];
+        // a global mean p_s of ~986 hPa; fall back to the coldest air.
+        const theta_r = sW > 0 ? sTheta / sW : last;
         Tref[k] = theta_r * Math.pow(P[k] / 1000, KAPPA);
     }
     return Tref;
@@ -314,14 +313,85 @@ function dByDp_levels(arr, nlat, k, i, P) {
  *                                   diagnostics; it counts the unavailable part of
  *                                   the meridional T contrast, so P_M comes out
  *                                   ~10-20 % larger).
- * @param {object} [opts]           { seasonal, source }: the 3-month centred
- *                                   mean flag and the time slice (diag_source.js;
- *                                   null = active climatology).
+ * @param {object} [opts]           { seasonal, source, eddies }: the 3-month
+ *                                   centred mean flag, the time slice
+ *                                   (diag_source.js; null = active climatology)
+ *                                   and which eddies count: 'all' | 'stationary'
+ *                                   | 'transient'. A slice without the transient
+ *                                   tiles gets its stationary ones whatever was
+ *                                   asked (`eddies` in the result says which).
  */
-export function computeLorenzCycle(month, refType = 'lorenz', { seasonal = false, source = null } = {}) {
-    const { nlat, nlon } = GRID;
+export function computeLorenzCycle(month, refType = 'lorenz',
+                                   { seasonal = false, source = null, eddies = 'stationary' } = {}) {
     // LEVELS, plus 400 and 600 hPa where the tree has them (diag_source.js).
     const P = sourceLevels([source], LORENZ_INGREDIENTS.pl);
+    if (eddies !== 'stationary') {
+        const has = hasTransients(source, LORENZ_INGREDIENTS.transients);
+        if (has == null) return null;
+        if (has) return withTransients(month, seasonal, refType, P, eddies);
+    }
+    return oneCycle(month, seasonal, source, refType, P, null);
+}
+
+// Each climatological month's cycle, as computed: the panel redraws whenever a
+// tile lands, and an annual mean needs twelve of them.
+const _months = new Map();
+const MAX_MONTHS = 48;
+
+function climoMonthCycle(month, refType, P) {
+    const key = `${getActivePeriod()}|${month}|${refType}|${P.length}`;
+    const hit = _months.get(key);
+    if (hit) return hit;
+    const tr = loadTransients(month, P);
+    const out = tr && oneCycle(month, false, null, refType, P, tr);
+    if (!out) return null;
+    _months.set(key, out);
+    while (_months.size > MAX_MONTHS) _months.delete(_months.keys().next().value);
+    return out;
+}
+
+/** Transient-eddy tiles of one climatological month: { name: [tile per level,
+ *  null above TRANSIENT_TOP] }; null while any is missing. */
+function loadTransients(month, P) {
+    const out = {};
+    let missing = false;
+    for (const name of LORENZ_INGREDIENTS.transients) {
+        out[name] = P.map((p) => {
+            if (p < TRANSIENT_TOP) return null;
+            const t = sourceMonth(name, month, p, null);
+            if (!t) missing = true;
+            return t;
+        });
+    }
+    return missing ? null : out;
+}
+
+/** The active climatology's cycle with the transient eddies: one month, or the
+ *  mean of the monthly cycles. Every month is tried, so they are computed as
+ *  their tiles land. */
+function withTransients(month, seasonal, refType, P, eddies) {
+    const months = climoWindowMonths(month, seasonal).map((m) => climoMonthCycle(m, refType, P));
+    if (months.some((m) => !m)) return null;
+    const mean = (f) => months.reduce((s, m) => s + f(m), 0) / months.length;
+    const part = (name) => Object.fromEntries(Object.keys(months[0].split[name])
+        .map((q) => [q, mean((m) => m.split[name][q])]));
+    const split = { stationary: part('stationary'), transient: part('transient') };
+    const pick = (q) => (eddies === 'all' ? split.stationary[q] + split.transient[q] : split.transient[q]);
+    return {
+        refType, eddies, split,
+        levels: P,
+        Tref: months[0].Tref.map((_, k) => mean((m) => m.Tref[k])),
+        reservoirs: { PM: mean((m) => m.reservoirs.PM), PE: pick('PE'),
+                      KM: mean((m) => m.reservoirs.KM), KE: pick('KE') },
+        conversions: { C_PM_PE: pick('C_PM_PE'), C_PE_KE: pick('C_PE_KE'), C_KE_KM: pick('C_KE_KM'),
+                       C_PM_KM: mean((m) => m.conversions.C_PM_KM) },
+    };
+}
+
+/** The cycle of one time slice. The reservoirs and conversions returned are
+ *  the stationary eddies'; with `tr` (loadTransients) `split` has both parts. */
+function oneCycle(month, seasonal, source, refType, P, tr) {
+    const { nlat, nlon } = GRID;
     const N = P.length;
 
     // Pull every needed tile up front. If anything is missing, the panel
@@ -413,17 +483,21 @@ export function computeLorenzCycle(month, refType = 'lorenz', { seasonal = false
     // Per-(lat) and per-(level) area / zonal aggregates we need.
     // Stationary eddy products: ⟨T*²⟩, ⟨u*²+v*²⟩, ⟨v*T*⟩, ⟨ω*T*⟩, ⟨u*v*⟩, ⟨u*ω*⟩
     // Built level-by-level. T̂ = [T] - T_ref also lives here.
-    const PE_int = new Float32Array(N);    // (R/2g)·⟨T*²⟩/(γp) per level (vertical integrand, J/m²/Pa weighted by dp later)
-    const KE_int = new Float32Array(N);    // (1/2g)·⟨u*²+v*²⟩ per level
+    // The eddy ones once for the stationary eddies and once for the transient,
+    // NaN at the levels without them (trapInP skips those layers).
+    const eddyInt = () => ({
+        PE: new Float32Array(N),        // (R/2g)·⟨T*²⟩/(γp) per level (vertical integrand, J/m²/Pa weighted by dp later)
+        KE: new Float32Array(N),        // (1/2g)·⟨u*²+v*²⟩
+        PMPE_y: new Float32Array(N),    // -(R/g)·area-mean(⟨v*T*⟩/(γp) · ∂[T]/∂y)
+        PMPE_p: new Float32Array(N),    // -(R/g)·area-mean(⟨ω*T*⟩ · p^-κ ∂(p^κ T̂/(γp))/∂p)
+        PEKE: new Float32Array(N),      // -(R/g)·area-mean(⟨ω*T*⟩/p)
+        KEKM_y: new Float32Array(N),    // (1/g)·area-mean(⟨u*v*⟩ · cos·∂([u]/cos)/∂y)
+        KEKM_p: new Float32Array(N),    // (1/g)·area-mean(⟨u*ω*⟩ · ∂[u]/∂p)
+    });
+    const ST = eddyInt(), TR = tr ? eddyInt() : null;
     const PM_int = new Float32Array(N);    // (R/2g)·area-mean(T̂²/(γp))
     const KM_int = new Float32Array(N);    // (1/2g)·area-mean([u]²+[v]²)
 
-    // Conversion integrands (per level, in p):
-    const cPMPE_y = new Float32Array(N);   // -(R/g)·area-mean(⟨v*T*⟩/(γp) · ∂[T]/∂y)  (per level dp)
-    const cPMPE_p = new Float32Array(N);   // -(R/g)·area-mean(⟨ω*T*⟩ · p^-κ ∂(p^κ T̂/(γp))/∂p)
-    const cPEKE   = new Float32Array(N);   // -(R/g)·area-mean(⟨ω*T*⟩/p)
-    const cKMKE_y = new Float32Array(N);   // (1/g)·area-mean(⟨u*v*⟩ · cos·∂([u]/cos)/∂y)
-    const cKMKE_p = new Float32Array(N);   // (1/g)·area-mean(⟨u*ω*⟩ · ∂[u]/∂p)
     const cPMKM   = new Float32Array(N);   // -(R/g)·area-mean([ω]″[T]″/p)
 
     // p^κ T̂/(γp) at every (level, lat), indexed [k * nlat + i] for
@@ -471,11 +545,28 @@ export function computeLorenzCycle(month, refType = 'lorenz', { seasonal = false
 
         // Area-weighted accumulators. A latitude counts by cosφ × the share of
         // its circle above ground; ÷ Σcosφ over the whole sphere below.
-        let acc_Tstar2 = 0, acc_uv2 = 0, acc_That2 = 0, acc_Kmean = 0;
-        let acc_term_y = 0, acc_term_p = 0;
-        let acc_PEKE   = 0;
-        let acc_KMKE_y = 0, acc_KMKE_p = 0;
-        let acc_PMKM   = 0;
+        let acc_That2 = 0, acc_Kmean = 0, acc_PMKM = 0;
+        const accSt = new Float64Array(7);
+        const trk = tr && tr.tptp[k]
+            ? LORENZ_INGREDIENTS.transients.map((name) => tr[name][k]) : null;
+        const accTr = trk ? new Float64Array(7) : null;
+        // Add one latitude's eddy moments (sums over its air ÷ nlon) to the
+        // level's area sums: T², u² + v², vT, ωT, uv, uω.
+        const add = (acc, T2, uv2, vT, wT, uv, uw, c, dTdyi, dThat_dp, dUcosDyi, dUbar_dp) => {
+            // Reservoirs.
+            acc[0] += T2 * c;
+            acc[1] += uv2 * c;
+            // C(P_M → P_E): the meridional eddy heat flux acting on the
+            // gradient, plus the vertical one acting on the vertical structure
+            // of T̂ (P&O form; small next to the meridional term).
+            if (Number.isFinite(dTdyi)) acc[2] += vT * dTdyi * c;
+            if (Number.isFinite(dThat_dp)) acc[3] += wT * dThat_dp * c;
+            // C(P_E → K_E) — eddy buoyancy flux  -(R/g)·⟨ω*T*⟩/p
+            acc[4] += wT * c;
+            // C(K_E → K_M) — eddy momentum on the ∂([u]/cosφ)/∂y, plus vertical leg.
+            if (Number.isFinite(dUcosDyi)) acc[5] += uv * c * c * dUcosDyi;   // include cosφ once explicitly
+            if (Number.isFinite(dUbar_dp)) acc[6] += uw * dUbar_dp * c;
+        };
 
         // (∂[u]/∂p and ∂(p^κ T̂/(γp))/∂p computed per-lat below.)
 
@@ -517,29 +608,23 @@ export function computeLorenzCycle(month, refType = 'lorenz', { seasonal = false
             const dUbar_dp = dByDp_levels(UzmFlat, nlat, k, i, P);
             const dThat_dp = pMinusKappa * dByDp_levels(ThatScaled, nlat, k, i, P);
 
-            // Reservoirs at this (k, i).
-            acc_Tstar2 += T2_zon * c;
-            acc_uv2    += uv2_zon * c;
             acc_That2  += (That * That) * cf;
             acc_Kmean  += (Ubar * Ubar + Vbar * Vbar) * cf;
 
-            // Conversion integrands at this (k, i).
-            // C(P_M → P_E)  -- meridional eddy heat flux acting on the gradient.
-            if (Number.isFinite(dTdy[i]))
-                acc_term_y += vT_zon * dTdy[i] * c;
-            // Plus the vertical eddy heat flux acting on the vertical structure
-            // of T̂ (P&O form; small next to the meridional term).
-            if (Number.isFinite(dThat_dp))
-                acc_term_p += wT_zon * dThat_dp * c;
-
-            // C(P_E → K_E) — eddy buoyancy flux  -(R/g)·⟨ω*T*⟩/p
-            acc_PEKE += wT_zon * c;
-
-            // C(K_M → K_E) — eddy momentum on the ∂([u]/cosφ)/∂y, plus vertical leg.
-            if (Number.isFinite(dUcosDy[i]))
-                acc_KMKE_y += uv_zon * c * c * dUcosDy[i];   // include cosφ once explicitly
-            if (Number.isFinite(dUbar_dp))
-                acc_KMKE_p += uw_zon * dUbar_dp * c;
+            add(accSt, T2_zon, uv2_zon, vT_zon, wT_zon, uv_zon, uw_zon, c,
+                dTdy[i], dThat_dp, dUcosDy[i], dUbar_dp);
+            if (trk) {
+                const [TT, UU, VV, VT, WT, UV, UW] = trk;
+                let t2 = 0, e2 = 0, vt = 0, wt = 0, uv = 0, uw = 0;
+                for (let j = 0; j < nlon; j++) {
+                    const idx = i * nlon + j;
+                    if (P[k] > SP[idx] || !Number.isFinite(TT[idx])) continue;
+                    t2 += TT[idx]; e2 += UU[idx] + VV[idx];
+                    vt += VT[idx]; wt += WT[idx]; uv += UV[idx]; uw += UW[idx];
+                }
+                add(accTr, t2 / nlon, e2 / nlon, vt / nlon, wt / nlon, uv / nlon, uw / nlon, c,
+                    dTdy[i], dThat_dp, dUcosDy[i], dUbar_dp);
+            }
 
             // C(P_M → K_M) — mean meridional circulation: -(R/g)·[ω]″T̂/p
             // (= [ω]″[T]″: ⟨[ω]″⟩ = 0 takes T_ref out).
@@ -549,40 +634,49 @@ export function computeLorenzCycle(month, refType = 'lorenz', { seasonal = false
         const cs = cosSum > 0 ? cosSum : 1;
         const gpSafe = Math.max(gp, 1e-9);
 
-        // Reservoir per-level (units J/m²/Pa, integrate in p later).
+        // Per-level integrands (J/m²/Pa and W/m²/Pa, integrated in p later).
         // R/(2g) is the canonical Vallis/Holton-Hakim leading factor.
-        PE_int[k] = (R_DRY / (2 * G)) * (acc_Tstar2 / cs) / gpSafe;
-        KE_int[k] = (1 / (2 * G)) * (acc_uv2 / cs);
         PM_int[k] = (R_DRY / (2 * G)) * (acc_That2 / cs) / gpSafe;
         KM_int[k] = (1 / (2 * G)) * (acc_Kmean / cs);
-
-        // Conversion per-level integrands (units W/m²/Pa, integrate in p later).
-        cPMPE_y[k] = -(R_DRY / G) * (acc_term_y / cs) / gpSafe;
-        cPMPE_p[k] = -(R_DRY / G) * (acc_term_p / cs);   // 1/(γp) is inside ThatScaled
-        cPEKE[k]   = -(R_DRY / G) * (acc_PEKE / cs) / p;
-        cKMKE_y[k] = (1 / G) * (acc_KMKE_y / cs);
-        cKMKE_p[k] = (1 / G) * (acc_KMKE_p / cs);
+        const store = (E, acc) => {
+            E.PE[k] = (R_DRY / (2 * G)) * (acc[0] / cs) / gpSafe;
+            E.KE[k] = (1 / (2 * G)) * (acc[1] / cs);
+            E.PMPE_y[k] = -(R_DRY / G) * (acc[2] / cs) / gpSafe;
+            E.PMPE_p[k] = -(R_DRY / G) * (acc[3] / cs);   // 1/(γp) is inside ThatScaled
+            E.PEKE[k]   = -(R_DRY / G) * (acc[4] / cs) / p;
+            E.KEKM_y[k] = (1 / G) * (acc[5] / cs);
+            E.KEKM_p[k] = (1 / G) * (acc[6] / cs);
+        };
+        store(ST, accSt);
+        if (TR) {
+            if (accTr) store(TR, accTr);
+            else for (const f of Object.values(TR)) f[k] = NaN;
+        }
         cPMKM[k]   = -(R_DRY / G) * (acc_PMKM / cs) / p;
     }
 
     const PM = trapInP(PM_int, P);
-    const PE = trapInP(PE_int, P);
     const KM = trapInP(KM_int, P);
-    const KE = trapInP(KE_int, P);
-
-    const C_PM_PE = trapInP(cPMPE_y, P) + trapInP(cPMPE_p, P);
-    const C_PE_KE = trapInP(cPEKE, P);
-    // K_E → K_M: positive when stationary eddies surrender momentum to the
+    const C_PM_KM = trapInP(cPMKM, P);
+    // K_E → K_M: positive when the eddies surrender momentum to the
     // zonal-mean flow (eddies decaying into the jet). The integrand
     // ⟨u*v*⟩ cosφ ∂([u]/cosφ)/∂y already carries the right sign.
-    const C_KE_KM = trapInP(cKMKE_y, P) + trapInP(cKMKE_p, P);
-    const C_PM_KM = trapInP(cPMKM, P);
+    const total = (E) => ({
+        PE: trapInP(E.PE, P),
+        KE: trapInP(E.KE, P),
+        C_PM_PE: trapInP(E.PMPE_y, P) + trapInP(E.PMPE_p, P),
+        C_PE_KE: trapInP(E.PEKE, P),
+        C_KE_KM: trapInP(E.KEKM_y, P) + trapInP(E.KEKM_p, P),
+    });
+    const st = total(ST);
 
     return {
         refType,
+        eddies: 'stationary',
+        split: TR ? { stationary: st, transient: total(TR) } : null,
         levels: P,                                            // hPa
         Tref,                                                 // K, at each levels[k]
-        reservoirs: { PM, PE, KM, KE },                       // J/m²
-        conversions: { C_PM_PE, C_PE_KE, C_KE_KM, C_PM_KM },  // W/m²
+        reservoirs: { PM, PE: st.PE, KM, KE: st.KE },         // J/m²
+        conversions: { C_PM_PE: st.C_PM_PE, C_PE_KE: st.C_PE_KE, C_KE_KM: st.C_KE_KM, C_PM_KM },  // W/m²
     };
 }

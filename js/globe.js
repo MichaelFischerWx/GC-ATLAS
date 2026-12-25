@@ -39,7 +39,8 @@ import { buildMBudgetView } from './m_budget.js';
 import { buildQBudgetView } from './q_budget.js';
 import { buildHBudgetView } from './h_budget.js';
 import { buildTransportView, transportSlots, transportTilesMissing, TRANSPORT_INGREDIENTS } from './transport.js';
-import { sourceFromState, sourceKey, sourceYears, sourceMonth, shiftSource, sourceWindow, sourceLevels } from './diag_source.js';
+import { sourceFromState, sourceKey, sourceYears, sourceMonth, shiftSource, sourceWindow, sourceLevels,
+         hasTransients, TRANSIENT_TOP } from './diag_source.js';
 import { ParcelField } from './parcels.js';
 import { GifExporter, downloadBlob } from './gif_export.js';
 import { FieldPicker } from './field_picker.js';
@@ -115,8 +116,12 @@ const XS_INFO = { field: 'field-info', psi: 'psi-info', M: 'm-info', ug: 'ug-inf
                   epflux: 'ep-info', mbudget: 'mb-info', qbudget: 'qh-info', hbudget: 'qh-info' };
 function xsDiagUses(diag, name) {
     const ing = XS_DIAG_INGREDIENTS[diag];
-    return !!ing && ((ing.pl || []).includes(name) || (ing.sl || []).includes(name));
+    return !!ing && ingredientUses(ing, name);
 }
+function ingredientUses(ing, name) {
+    return ['pl', 'sl', 'transients'].some((k) => (ing[k] || []).includes(name));
+}
+const EDDY_LABELS = { all: 'all eddies', stationary: 'stationary eddies', transient: 'transient eddies' };
 
 // Split a polyline at points where consecutive x-coords jump by more than
 // `maxJump` (i.e., the line crosses the equirectangular map's seam when the
@@ -232,6 +237,7 @@ class GlobeApp {
             // on GCS yet.
             slidingClimo: true,
             lorenzRef: 'lorenz',     // 'lorenz' (sorted) | 'simple' (area-mean)
+            eddies: 'all',           // EP-flux and Lorenz panels: 'all' | 'stationary' | 'transient'
             xsArc: null,             // { start:{lat,lon}, end:{lat,lon} } or null for zonal-mean
             xsDiag: 'field',         // 'field' | 'psi' | 'M' | 'N2' | 'epflux' | 'mbudget'
             xsStrat: false,          // Ψ / M, Q, H budgets: show the stratosphere (else 1000–100 hPa)
@@ -674,9 +680,9 @@ class GlobeApp {
             // terms read the neighbouring months too.
             const xsMonth = s.xsDiag === 'transport' ? this._transportNeedsMonth(month) : diagMonth;
             if (s.showXSection && xsNeeds && xsMonth) this._queueRefresh('xs');
-            // Lorenz cycle needs u, v, w, t at every level, and sp, for the current month.
-            const lorenzIngredient = LORENZ_INGREDIENTS.pl.includes(name) || LORENZ_INGREDIENTS.sl.includes(name);
-            if (s.showLorenz && lorenzIngredient && diagMonth) {
+            // Lorenz cycle needs u, v, w, t (and the transient eddies) at every
+            // level, and sp, for the current month.
+            if (s.showLorenz && ingredientUses(LORENZ_INGREDIENTS, name) && diagMonth) {
                 this._queueRefresh('lorenz');
             }
             // Area-mean time-series: any per-year tile of the displayed
@@ -2351,7 +2357,7 @@ class GlobeApp {
             this.state.xsUserVmin = null;
             this.state.xsUserVmax = null;
         }
-        if ('xsDiag' in patch || 'xsAnom' in patch || 'trQty' in patch) {
+        if ('xsDiag' in patch || 'xsAnom' in patch || 'trQty' in patch || 'eddies' in patch) {
             // Each xs diagnostic has its own units (Ψ in 10⁹ kg/s, M in 10⁹
             // m²/s, N² in 10⁻⁴ s⁻², EP flux, budgets …), and an anomaly spans
             // a fraction of the full field's range. A clamp set for one mode
@@ -2844,7 +2850,7 @@ class GlobeApp {
         // globe and its particles.
         const keys = Object.keys(patch);
         const xsOnly = keys.length > 0 && keys.every((k) => XS_ONLY_KEYS.has(k));
-        if (!xsOnly) this.updateField();
+        if (!xsOnly && !keys.every((k) => k === 'eddies')) this.updateField();
         if (this.state.showXSection) this.updateXSection();
         else if ('showXSection' in patch) this.updateArcLine();   // hide the arc with the panel
         if (this.state.showLorenz && !xsOnly) this.updateLorenz();
@@ -2860,8 +2866,11 @@ class GlobeApp {
         const seasonal = this._avgWindow();
         const notice = this._diagSourceNotice(LORENZ_INGREDIENTS);
         const cycle = notice ? null
-            : computeLorenzCycle(month, lorenzRef, { seasonal, source: this._diagSource() });
+            : computeLorenzCycle(month, lorenzRef,
+                { seasonal, source: this._diagSource(), eddies: this.state.eddies });
         this._lzPending = !cycle && !notice;
+        const part = cycle?.eddies || this._eddyPart(LORENZ_INGREDIENTS) || this.state.eddies;
+        this._syncEddyControls();
         const setText = (id, t) => { const el = document.getElementById(id); if (el) el.textContent = t; };
         const setConv = (id, val) => {
             const el = document.getElementById(id);
@@ -2874,13 +2883,25 @@ class GlobeApp {
             // Display in MJ/m² (J/m² ÷ 1e6).
             if (!Number.isFinite(val)) { setText(id, '—'); return; }
             const mj = val / 1e6;
-            setText(id, mj >= 100 ? mj.toFixed(0) : mj.toFixed(1));
+            setText(id, mj.toFixed(2));
         };
         const title = document.getElementById('lorenz-title');
-        if (title) title.textContent = 'Lorenz energy cycle · stationary eddies'
+        if (title) title.textContent = `Lorenz energy cycle · ${EDDY_LABELS[part]}`
             + (notice ? ` · ${notice}` : this._diagSourceSuffix());
         const foot = document.getElementById('lorenz-foot-note');
-        if (foot) foot.textContent = this._diagEddyNote();
+        if (foot) foot.textContent = this._diagEddyNote(part);
+        // How much of the eddies' work the stationary waves do.
+        const share = document.getElementById('lorenz-share');
+        if (share) {
+            const st = part === 'all' ? cycle?.split?.stationary : null;
+            share.hidden = !st;
+            if (st) {
+                const pct = (q, total) => `${Math.round(100 * st[q] / total)} %`;
+                share.textContent = `Stationary eddies: ${pct('PE', cycle.reservoirs.PE)} of P_E, `
+                    + `${pct('KE', cycle.reservoirs.KE)} of K_E, `
+                    + `${pct('C_PM_PE', cycle.conversions.C_PM_PE)} of C(P_M → P_E). The rest is transient.`;
+            }
+        }
         if (!cycle) {
             // Ingredients not cached yet — e.g. a shared link that opens the
             // panel (URL restore skips setState's prefetch), or a new year /
@@ -2909,7 +2930,7 @@ class GlobeApp {
         // marker via the line's `transform` if needed. For now we leave
         // arrows pointing in canonical direction and let the sign in the
         // label communicate reversal.
-        const widthFor = (v) => Number.isFinite(v) ? Math.max(0.8, Math.min(4.5, Math.abs(v) * 0.6)) : 1.2;
+        const widthFor = (v) => Number.isFinite(v) ? Math.max(0.8, Math.min(4.5, Math.abs(v) * 1.5)) : 1.2;
         const setArrow = (id, val) => {
             const el = document.getElementById(id);
             if (el) el.setAttribute('stroke-width', widthFor(val).toFixed(2));
@@ -2918,6 +2939,37 @@ class GlobeApp {
         setArrow('lz-arrow-PEKE', cycle.conversions.C_PE_KE);
         setArrow('lz-arrow-KEKM', cycle.conversions.C_KE_KM);
         setArrow('lz-arrow-PMKM', cycle.conversions.C_PM_KM);
+    }
+
+    /** Which eddies a panel reading `ing` shows for the globe's time slice:
+     *  the selector's choice, or 'stationary' where the 6-hourly ones don't
+     *  exist (1996–2025, single years, composites, anomalies). Null while the
+     *  climatology's manifest loads. */
+    _eddyPart(ing) {
+        if (this.state.eddies === 'stationary') return 'stationary';
+        const has = hasTransients(this._diagSource(), ing.transients);
+        return has == null ? null : has ? this.state.eddies : 'stationary';
+    }
+
+    /** The All / Stationary / Transient buttons of both panels: what is drawn
+     *  is lit, and choices this time slice can't supply are greyed out. */
+    _syncEddyControls() {
+        const row = document.getElementById('ep-eddies');
+        if (row) row.hidden = this.state.xsDiag !== 'epflux';
+        for (const [id, ing] of [['ep-eddies', EP_FLUX_INGREDIENTS], ['lz-eddies', LORENZ_INGREDIENTS]]) {
+            const box = document.getElementById(id);
+            if (!box) continue;
+            const has = hasTransients(this._diagSource(), ing.transients) !== false;
+            const shown = has ? this.state.eddies : 'stationary';
+            box.querySelectorAll('button[data-eddies]').forEach((b) => {
+                const on = b.dataset.eddies === shown;
+                b.classList.toggle('active', on);
+                b.setAttribute('aria-pressed', String(on));
+                b.disabled = !has && b.dataset.eddies !== 'stationary';
+            });
+            box.title = has ? '' : 'The 6-hourly (transient) eddies exist for the 30-year climatologies '
+                + 'from 1961–1990 to 1991–2020, so this time slice shows its stationary eddies';
+        }
     }
 
     /** Prefetch every tile a cross-section diagnostic reads, for the
@@ -2978,7 +3030,18 @@ class GlobeApp {
         // pull its tiles behind it.
         if (this._annualBudgetNotice((ing.pl || []).length * levels.length + (ing.sl || []).length)) return;
         const monthsOf = () => slotsFn().map(s => s.month);
-        if (!src) { this._prefetchClimoIngredients(ing, true, monthsOf(), levels); return; }
+        if (!src) {
+            this._prefetchClimoIngredients(ing, true, monthsOf(), levels);
+            // The transient eddies for the months shown only: they are seven
+            // more fields for the Lorenz cycle.
+            if (ing.transients && ['all', 'transient'].includes(this._eddyPart(ing))) {
+                for (const L of levels) {
+                    if (L < TRANSIENT_TOP) continue;
+                    for (const name of ing.transients) prefetchField(name, { level: L, months: monthsOf() });
+                }
+            }
+            return;
+        }
         if (withClimo) this._prefetchClimoIngredients(ing, false, monthsOf(), levels);
         // Per-year fan-out is debounced on the slice: the year slider fires
         // on every step of a drag, and only the year it stops on should
@@ -3059,6 +3122,12 @@ class GlobeApp {
         if (this._xsAnomActive()) sources.push(null);
         const masked = (ing.sl || []).includes('sp');
         const levels = this._ingLevels(ing, sources);
+        if (ing.transients) {
+            const part = this._eddyPart(ing);
+            if (!part) return false;
+            if (part !== 'stationary' && !levels.every(L => L < TRANSIENT_TOP || ing.transients.every(name =>
+                this._diagMonths().every(m => sourceMonth(name, m, L, null))))) return false;
+        }
         return sources.every(src => levels.every(L => (ing.pl || []).every(name =>
             sourceMonth(name, month, L, src, seasonal)))
             && (!masked || sourceMonth('sp', month, null, src, seasonal)));
@@ -3132,6 +3201,7 @@ class GlobeApp {
             }
         }
         this._syncTransportControls();
+        this._syncEddyControls();
         let zm;
         let effCmap = cmap;
         if (xsDiag === 'psi') {
@@ -3167,7 +3237,7 @@ class GlobeApp {
                 zm.contourInterval = 1;              // 10⁻⁴ s⁻²
             }
         } else if (xsDiag === 'epflux') {
-            zm = computeEPFlux(month, xsOpts);
+            zm = computeEPFlux(month, { ...xsOpts, eddies: this.state.eddies });
             if (!zm) {
                 return this._xsDiagPending(canvas, xsDiag);
             } else {
@@ -3262,9 +3332,9 @@ class GlobeApp {
             zm.contourInterval = FIELDS[field]?.contour || 0;
         }
         // Ψ and the M/Q/H budgets open on 1000–100 hPa, the stratosphere a
-        // toggle away; EP flux starts at 50 hPa, below the 10 hPa row whose
-        // ∇·F it leaves out.
-        // The transient eddies start at 50 hPa.
+        // toggle away; EP flux starts below the top row, whose ∇·F it
+        // leaves out: at 50 hPa for the stationary eddies (10 hPa row), at
+        // 100 hPa with the transient ones (50 hPa row).
         const pTop = xsDiag === 'field' ? FIELDS[field]?.levels?.[0] : this._xsPlotTop(xsDiag, zm);
         if (pTop) zm = cropSectionTop(zm, pTop);
         // A signed field's section keeps white on zero, as on the globe.
@@ -3324,9 +3394,12 @@ class GlobeApp {
                     N2:  `N² = -(g²p / R T θ) · [∂θ/∂p] over the air · ∂θ/∂p in ln p${extra} · static stability · hatched: below ground`,
                     epflux: (anomaly
                         ? `ΔF = F(selection) − F(${ref}) — stationary eddies; shading: ∇·ΔF (m s⁻¹ day⁻¹)`
-                        : 'F = (-a cos φ [u′v′], a cos φ f [v′θ′] / ∂[θ]/∂p) — stationary eddies; shading: ∇·F (m s⁻¹ day⁻¹)')
+                        : `F = (-a cos φ [uv], a cos φ f [vθ] / ∂[θ]/∂p) of ${zm.eddies === 'all' ? 'all eddies' : `the ${EDDY_LABELS[zm.eddies]}`}`
+                          + '; shading: ∇·F (m s⁻¹ day⁻¹)')
                         + ` · ∂/∂p in ln p${extra ? ', with 400 and 600 hPa' : ''}`
-                        + ' · from 50 hPa (∇·F at 10 hPa left out) · arrow length ∝ √|F|'
+                        + (zm.eddies === 'stationary' ? ' · from 50 hPa (∇·F at 10 hPa left out)'
+                            : ' · from 100 hPa (the transient eddies start at 50 hPa, and ∇·F needs a level above)')
+                        + ' · arrow length ∝ √|F|'
                         + (zm._arrowKey
                             ? ` · reference arrow: F_φ = ${fmtSci(zm._arrowKey.fphi)} m³ s⁻²`
                               + (Number.isFinite(zm._arrowKey.fp)
@@ -3341,7 +3414,7 @@ class GlobeApp {
                         : 'total = ∫∫ (R_TOA − ⟨R_TOA⟩) dA · atmosphere = ∮∫ E v dp/g (ERA5 hourly) · ocean = total − atmosphere',
                 }[xsDiag] || 'Zonal-mean diagnostic';
                 const eddyDiag = ['epflux', 'mbudget', 'qbudget', 'hbudget', 'transport'].includes(xsDiag);
-                hint.innerHTML = desc + (eddyDiag ? this._diagEddyNote() : '');
+                hint.innerHTML = desc + (eddyDiag ? this._diagEddyNote(zm.eddies) : '');
             } else {
                 const lines = zm.isentropes
                     ? `Lines: isentropes ${THETA_LEVELS[0]}–${THETA_LEVELS[THETA_LEVELS.length - 1]} K, `
@@ -3375,7 +3448,7 @@ class GlobeApp {
     /** Top of the plotted section (hPa), or 0 for the full grid. */
     _xsPlotTop(xsDiag, zm) {
         if (zm.kind !== 'zonal' || zm.type !== 'pl') return 0;
-        if (xsDiag === 'epflux') return 50;
+        if (xsDiag === 'epflux') return zm.eddies === 'stationary' ? 50 : 100;
         if (STRAT_TOGGLE_DIAGS.has(xsDiag) && !this.state.xsStrat) return 100;
         return 0;
     }
@@ -3952,8 +4025,13 @@ class GlobeApp {
 
     /** Footer note for eddy diagnostics of a multi-year slice: the eddies
      *  are departures of the multi-year-mean flow, not the mean of each
-     *  year's eddies. */
-    _diagEddyNote() {
+     *  year's eddies. With the transients (`part`), a season or an annual
+     *  mean averages the monthly fluxes instead (ep_flux.js, lorenz.js). */
+    _diagEddyNote(part = 'stationary') {
+        if (part !== 'stationary') {
+            return this.state.annual ? ' · mean of the 12 months'
+                : this.state.seasonal ? ' · mean of the 3 months' : '';
+        }
         // An annual mean's stationary eddies are departures of the annual-mean
         // flow (the time-mean definition, Peixoto & Oort 1992), not the mean
         // of each month's eddies.
@@ -4146,7 +4224,7 @@ class GlobeApp {
         const lat = (v) => (Number.isFinite(v) ? `${Math.abs(v)}°${v >= 0 ? 'N' : 'S'}` : '—');
         const nMonths = t.months.length;
         const resid = 'Transient = atmosphere − MMC − stationary eddies: a residual that also '
-            + 'absorbs the error of 12 pressure levels, so trust it where it is large.';
+            + 'absorbs the error of the pressure levels, so trust it where it is large.';
         let text;
         if (t.quantity === 'energy') {
             const corr = `Atmosphere mass-corrected after Trenberth (1997) — up to `
@@ -5345,6 +5423,9 @@ class GlobeApp {
             const open = info.hasAttribute('hidden');
             if (open) { info.removeAttribute('hidden'); btn.classList.add('active'); }
             else      { info.setAttribute('hidden', ''); btn.classList.remove('active'); }
+        });
+        document.querySelectorAll('.eddy-seg button[data-eddies]').forEach((b) => {
+            b.addEventListener('click', () => this.setState({ eddies: b.dataset.eddies }));
         });
         document.querySelectorAll('input[name="lorenz-ref"]').forEach((radio) => {
             radio.addEventListener('change', (e) => {
@@ -6626,6 +6707,7 @@ class GlobeApp {
         check('toggle-seasonal',   s.seasonal);
         check('xs-anom-toggle',    s.xsAnom);
         this._syncTransportControls();
+        this._syncEddyControls();
         // Seasonal label shows the current 3-month window in parentheses
         // next to the checkbox so users see exactly what they're averaging.
         this._refreshSeasonalLabel();

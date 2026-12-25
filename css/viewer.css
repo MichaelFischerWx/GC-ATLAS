@@ -799,6 +799,20 @@ select optgroup option {
     width: max(calc(var(--xs-w) + 30px), min(720px, calc(100% - 2 * var(--gap) - 380px)));   /* clear of the colorbar */
 }
 #xsection-panel:not(.expanded) .xs-cb-wrap { width: var(--xs-w); }
+/* An open method note gives way so that the panel, and the buttons in its
+   header, stay inside the window. */
+.xsection:has(> .lz-info:not([hidden])), .lorenz:has(> .lz-info:not([hidden])) {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100% - 2 * var(--gap));
+}
+.lorenz:has(> .lz-info:not([hidden])) { max-height: calc(100% - 2 * var(--gap) - var(--toolbar-h) - 12px); }
+.xsection:has(> .lz-info:not([hidden])) > *, .lorenz:has(> .lz-info:not([hidden])) > * { flex: none; }
+.xsection > .lz-info:not([hidden]), .lorenz > .lz-info:not([hidden]) { flex: 0 1 auto; min-height: 110px; }
+@media (max-height: 820px) {   /* laptops: room to read the note */
+    .lorenz:has(> .lz-info:not([hidden])) > :is(svg, .xs-footer, .lz-share),
+    .xsection:has(> .lz-info:not([hidden])) > :is(.xs-cb-wrap, .xs-footer) { display: none; }
+}
 .xs-close, .xs-expand, .lz-info-btn {
     width: 28px; height: 28px;
     display: inline-grid; place-items: center;
@@ -1114,6 +1128,12 @@ select optgroup option {
 .lz-refchoose { margin: 0 0 6px; background: var(--p-surface); border-color: var(--panel-line-2); }
 .lz-refopt { font-size: var(--fs-sm); padding: 6px; color: var(--p-text-2); }
 .lz-refopt:has(input:checked) span { color: var(--accent-ink); font-weight: 600; }
+/* All / stationary / transient eddies (EP-flux and Lorenz panels) */
+.eddy-seg { margin: 0 0 8px; background: var(--p-surface); border-color: var(--panel-line-2); }
+.eddy-seg[hidden] { display: none; }
+.eddy-seg button { font-size: var(--fs-sm); color: var(--p-text-2); }
+.eddy-seg button:hover:not(.active):not(:disabled) { color: var(--p-text); background: var(--p-hover); }
+.lz-share { margin-top: 6px; font-size: var(--fs-xs); line-height: 1.45; color: var(--p-text-2); }
 
 /* ── Method popovers (the ⓘ notes) ───────────────────────────────── */
 .lz-info {

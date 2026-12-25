@@ -23,8 +23,8 @@ import { cachedMonth, perYearHasMonth, windowSlots, windowMean, rememberWindowMe
 import { customRangeYears, LEVELS } from './data.js';
 
 /** Pressure levels between LEVELS that a tile tree may also hold
- *  (pipeline/add_pressure_levels.py): the 1991–2020 climatology has them,
- *  the other climatologies and the per-year tree don't yet. */
+ *  (pipeline/add_pressure_levels.py): the 1991–2020 climatology and the
+ *  per-year tree have them, the other climatologies don't yet. */
 export const EXTRA_LEVELS = [400, 600];
 
 /** Levels the tree `src` reads from (the active climatology for null, else
@@ -188,4 +188,27 @@ function compositeMonth(name, month, level, years) {
         _composites.delete(_composites.keys().next().value);
     }
     return out;
+}
+
+// ── transient eddies ────────────────────────────────────────────────
+
+/** Top level of the transient-eddy tiles (hPa): their 6-hourly source has
+ *  nothing at 10 hPa. */
+export const TRANSIENT_TOP = 50;
+
+/** Does the tree `src` reads hold the transient-eddy covariances
+ *  (pipeline/build_transients.py) for every one of `names`? The 30-year
+ *  climatologies from 1961–1990 to 1991–2020 do; 1996–2025, single years and
+ *  composites don't. Null while the active climatology's manifest loads. */
+export function hasTransients(src, names) {
+    if (src) return false;
+    const m = getManifest(getActivePeriod());
+    if (!m) return null;
+    const g = m.groups.transients;
+    return !!g && names.every(n => g[n]);
+}
+
+/** Months a mean over `seasonal` averages for the active climatology. */
+export function climoWindowMonths(month, seasonal) {
+    return seasonal ? windowSlots(month, seasonal).map(w => w.month) : [month];
 }

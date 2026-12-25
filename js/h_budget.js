@@ -19,7 +19,8 @@
 //              column-energy-budget form, directly comparable to surface +
 //              TOA fluxes)
 //
-// Stationary eddies only — transients need daily data.
+// Stationary eddies only: the transient covariances of the climatologies
+// (group `transients`) are not added here.
 //
 // Surface heating overlay: when 1D mode + slhf/sshf/ssr/str/tsr/ttr tiles
 // cached, additional lines appear for LH+SH (turbulent), net column radiation,

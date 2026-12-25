@@ -7,7 +7,8 @@
 //
 // In monthly steady-state ∂[q]/∂t ≈ 0, so the implied surface source/sink
 // (residual) ≈ -[transport] should match the actual E - P (slhf/L_v - tp).
-// Stationary eddies only — transients need daily data.
+// Stationary eddies only: the transient covariances of the climatologies
+// (group `transients`) are not added here.
 //
 // Display forms:
 //   form='q':   ∂[q]/∂t per unit mass in g/(kg·day)

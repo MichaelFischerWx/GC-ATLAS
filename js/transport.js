@@ -19,7 +19,7 @@
 //                             mass-weighted and masked below ground
 //     TE   ≈ F_A − (MMC + SE)  everything the monthly means miss: sub-monthly
 //                             eddies, plus interannual covariance and the
-//                             error of 12 pressure levels against 137 model
+//                             error of 12–14 pressure levels against 137 model
 //                             levels (so: trust it where it is large).
 //
 // Moisture: the same with q in place of s (kg s⁻¹, shown as L_v·F in PW), and
