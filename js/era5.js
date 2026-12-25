@@ -33,7 +33,7 @@ function tileBaseFor(period) {
 const manifests = new Map();    // period → manifest JSON (or null while loading)
 const cache = new Map();        // key (with period prefix) → { values } | 'pending'
 const subscribers = new Set();  // fns({ name, month, level, period })
-// Tile-progress subscribers — fire on every fetch start + complete so the
+// Tile-progress subscribers — fire on every tile asked for + completed so the
 // loading overlay can show "X of Y tiles loaded" instead of an indefinite
 // spinner. `totalThisBatch` resets to the current pending count whenever
 // pending falls to 0 (i.e., between user-driven load bursts), so a gallery
@@ -341,12 +341,12 @@ export function requestField(name, { month, level, kind = 'mean', period = 'defa
         // kind, period, year) slice. Works for climatology (year=null)
         // AND single-year (year=YYYY) so the colorbar doesn't shift as
         // the user scrubs months within a fixed year.
-        const agg = sliceRanges.get(sliceKey(name, useLevel, kind, eff, year));
+        const { vmin, vmax } = sliceRange(name, useLevel, kind, eff, year);
         hit.used = performance.now();
         return {
             values: hit.values,
-            vmin: agg ? agg.vmin : hit.vmin,
-            vmax: agg ? agg.vmax : hit.vmax,
+            vmin,
+            vmax,
             shape: r.meta.shape,
             units: r.meta.units,
             long_name: r.meta.long_name,
@@ -357,8 +357,77 @@ export function requestField(name, { month, level, kind = 'mean', period = 'defa
             year,
         };
     }
-    if (!hit) fetchTile(name, r.group, r.meta, month, useLevel, kind, eff, year);
+    askTile(VIEW, key, name, r.group, r.meta, month, useLevel, kind, eff, year);
     return null;
+}
+
+// ── request queue ────────────────────────────────────────────────────
+// Tiles wait their turn here rather than in the browser. A panel's level
+// stacks over the year are 700–800 tiles, ~100 MB: asked for at once they
+// share the connection evenly, so the month on screen arrives with the last
+// of them, and so does the globe's own map. (Past ~1,000 requests Chrome
+// starts refusing them.) What is being drawn goes first; then what an open
+// panel waits for; then the rest of the year, fetched so that stepping
+// through the months is smooth. Within a rank the latest asked for go first,
+// in the order they were asked: a panel asks again on every redraw, so its
+// tiles stay ahead of those of a view the user has left.
+const VIEW = 0, NEEDED = 1, IDLE = 2;
+// Requests under way at which a rank waits. HTTP/2 allows about 100 at once;
+// the ranks that can wait leave room for one that can't.
+const MAX_ACTIVE = [96, 32, 16];
+const queue = new Map();        // cache key → { rank, turn, tile }
+let active = 0;
+let turn = 0, turnOpen = false;
+
+/** Queue a tile, or move it up if it is still waiting. Not for cached ones. */
+function askTile(rank, key, ...tile) {
+    // One turn per burst of calls; the burst is sorted before any is sent.
+    if (!turnOpen) {
+        turnOpen = true;
+        turn += 1;
+        queueMicrotask(() => { turnOpen = false; sendTiles(); });
+    }
+    const job = queue.get(key);
+    if (job) {
+        if (rank > job.rank) return;
+        if (job.rank === IDLE && rank < IDLE) countTile();
+        job.rank = rank;
+        job.turn = turn;
+    } else if (!cache.has(key)) {
+        cache.set(key, 'pending');
+        queue.set(key, { rank, turn, tile });
+        if (rank < IDLE) countTile();
+    }
+}
+
+function sendTiles() {
+    while (queue.size) {
+        let key = null, job = null;
+        for (const [k, j] of queue) {
+            if (!job || j.rank < job.rank || (j.rank === job.rank && j.turn > job.turn)) { key = k; job = j; }
+        }
+        if (active >= MAX_ACTIVE[job.rank]) return;
+        queue.delete(key);
+        active += 1;
+        fetchTile(job.rank, key, ...job.tile).finally(() => { active -= 1; sendTiles(); });
+    }
+}
+
+/** Forget the queued tiles nothing on screen needs. The globe calls this
+ *  when its panels or time slice change; the panels ask again for theirs. */
+export function dropIdleTiles() {
+    for (const [key, job] of queue) {
+        if (job.rank === IDLE) { queue.delete(key); cache.delete(key); }
+    }
+}
+
+// Progress: a tile counts once something on screen needs it. The batch total
+// starts over if we were idle, otherwise it grows.
+function countTile() {
+    if (tilesPending === 0) tilesInBatch = 0;
+    tilesPending += 1;
+    tilesInBatch += 1;
+    notifyProgress();
 }
 
 // Per-tile dequantization ranges (meta.tiles) used to ride along in the
@@ -387,21 +456,13 @@ function ensureTileMeta(group, name, meta, period) {
     return tileMetaLoads.get(key);
 }
 
-async function fetchTile(name, group, meta, month, level, kind = 'mean', period = 'default', year = null, background = false) {
-    const key = keyOf(name, month, level, kind, period, year);
-    cache.set(key, 'pending');
+async function fetchTile(rank, key, name, group, meta, month, level, kind, period, year) {
     const url = tilePathFor(meta, group, name, level, month, kind, period, year);
-    // Progress: reset the batch total if we were idle, otherwise add to it.
-    if (tilesPending === 0) tilesInBatch = 0;
-    tilesPending += 1;
-    tilesInBatch += 1;
-    notifyProgress();
     try {
         // Start the per-tile metadata load alongside the tile itself (a no-op
         // with a fat manifest; packed tiles carry their own range).
         if (meta.encoding === 'f16-gz' && !meta.packed) ensureTileMeta(group, name, meta, period);
-        // What is on screen comes first; other months can wait.
-        const resp = await fetch(url, { priority: background ? 'low' : 'high' });
+        const resp = await fetch(url, { priority: rank === VIEW ? 'high' : 'low' });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         let values;
         if (meta.encoding === 'f16-gz') {
@@ -421,25 +482,8 @@ async function fetchTile(name, group, meta, month, level, kind = 'mean', period 
         // multiplying by 1000 (q) or dividing by DAY (radiative fluxes) is
         // valid for both mean and std variants.
         applyUnitConversions(name, values);
-        // Per-tile colorbar range. For most fields we use the true min/max,
-        // but a few (vorticity, divergence, vertical velocity, precipitation)
-        // are dominated by isolated topographic / convective spikes that
-        // squash the colorbar — for those we use a percentile clamp set in
-        // the FIELDS metadata as `clamp: { lo, hi }` (fractions in [0,1]).
-        const clamp = CLAMPS.get(name);
-        let vmin, vmax;
-        if (clamp) {
-            [vmin, vmax] = percentileBounds(values, clamp.lo, clamp.hi);
-        } else {
-            vmin = Infinity; vmax = -Infinity;
-            for (let i = 0; i < values.length; i++) {
-                const v = values[i];
-                if (v < vmin) vmin = v;
-                if (v > vmax) vmax = v;
-            }
-        }
-        cache.set(key, { values, vmin, vmax, used: performance.now() });
-        poolRange(name, level, kind, period, year, vmin, vmax);
+        cache.set(key, { values, used: performance.now() });
+        noteRange(key, name, level, kind, period, year);
         evictStaleTiles();
         for (const fn of subscribers) fn({ name, month, level, period, year });
     } catch (err) {
@@ -448,6 +492,7 @@ async function fetchTile(name, group, meta, month, level, kind = 'mean', period 
     }
     // Progress: decrement and notify regardless of success/failure so a
     // 404'd tile doesn't leave the counter stuck below zero.
+    if (rank === IDLE) return;
     tilesPending = Math.max(0, tilesPending - 1);
     notifyProgress();
 }
@@ -463,15 +508,54 @@ export function registerClamps(fields) {
 
 export function onFieldLoaded(fn) { subscribers.add(fn); return () => subscribers.delete(fn); }
 
+/** One tile's colour-bar range. For most fields the true min/max, but a few
+ *  (vorticity, divergence, vertical velocity, precipitation) are dominated by
+ *  isolated topographic / convective spikes that squash the colorbar — for
+ *  those a percentile clamp set in the FIELDS metadata as `clamp: { lo, hi }`
+ *  (fractions in [0,1]). */
+function tileRange(name, values) {
+    const clamp = CLAMPS.get(name);
+    if (clamp) return percentileBounds(values, clamp.lo, clamp.hi);
+    let vmin = Infinity, vmax = -Infinity;
+    for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+    }
+    return [vmin, vmax];
+}
+
 /** Range over every month loaded so far of one (name, level, kind, period,
  *  year) slice, so the colour bar stays put while the user scrubs months.
- *  A climatology slice (year null) never mixes with single years. */
+ *  A climatology slice (year null) never mixes with single years. Worked out
+ *  once the slice is shown: a percentile range takes ~4 ms, and the panels
+ *  read hundreds of tiles that never get a colour bar. */
 const sliceRanges = new Map();
+const unranged = new Map();     // slice not shown yet → its tiles' cache keys
 const sliceKey = (name, level, kind, period, year) => `${period}|${name}|${level ?? 'sl'}|${year ?? '_'}|${kind}`;
-function poolRange(name, level, kind, period, year, vmin, vmax) {
-    const key = sliceKey(name, level, kind, period, year), r = sliceRanges.get(key);
-    if (!r) sliceRanges.set(key, { vmin, vmax });
-    else { r.vmin = Math.min(r.vmin, vmin); r.vmax = Math.max(r.vmax, vmax); }
+function poolRange(range, name, values) {
+    const [vmin, vmax] = tileRange(name, values);
+    range.vmin = Math.min(range.vmin, vmin);
+    range.vmax = Math.max(range.vmax, vmax);
+}
+function noteRange(tileKey, name, level, kind, period, year) {
+    const key = sliceKey(name, level, kind, period, year), range = sliceRanges.get(key);
+    if (range) poolRange(range, name, cache.get(tileKey).values);
+    else if (unranged.has(key)) unranged.get(key).push(tileKey);
+    else unranged.set(key, [tileKey]);
+}
+function sliceRange(name, level, kind, period, year) {
+    const key = sliceKey(name, level, kind, period, year);
+    let range = sliceRanges.get(key);
+    if (!range) {
+        sliceRanges.set(key, range = { vmin: Infinity, vmax: -Infinity });
+        for (const k of unranged.get(key) || []) {
+            const t = cache.get(k);
+            if (t && t !== 'pending') poolRange(range, name, t.values);
+        }
+        unranged.delete(key);
+    }
+    return range;
 }
 
 /** Past MAX_TILES (~650 MB), drop tiles nothing has read for a few minutes.
@@ -487,8 +571,10 @@ function evictStaleTiles() {
     }
 }
 
-/** Kick off fetches for many months in parallel (for the "play" seasonal cycle). */
-export function prefetchField(name, { level = null, months = [1,2,3,4,5,6,7,8,9,10,11,12], kind = 'mean', period = 'default', year = null } = {}) {
+/** Ask for many months ahead of drawing them (all twelve for the "play"
+ *  seasonal cycle). `idle`: nothing on screen waits for these, so they load
+ *  after everything else. */
+export function prefetchField(name, { level = null, months = [1,2,3,4,5,6,7,8,9,10,11,12], kind = 'mean', period = 'default', year = null, idle = false } = {}) {
     const eff = resolvePeriod(period);
     const r = resolveField(name, eff);
     if (!r) return;
@@ -502,7 +588,8 @@ export function prefetchField(name, { level = null, months = [1,2,3,4,5,6,7,8,9,
     for (const m of months) {
         if (eff === 'per_year' && year != null && !perYearHasMonth(year, m, name)) continue;
         const key = keyOf(name, m, useLevel, kind, eff, year);
-        if (!cache.has(key)) fetchTile(name, r.group, r.meta, m, useLevel, kind, eff, year, true);
+        if (cache.has(key) && !queue.has(key)) continue;   // loaded, or on its way
+        askTile(idle ? IDLE : NEEDED, key, name, r.group, r.meta, m, useLevel, kind, eff, year);
     }
 }
 

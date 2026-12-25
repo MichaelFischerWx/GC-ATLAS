@@ -29,7 +29,7 @@ import { SunLight } from './sun.js';
 import { OrbitScene, ORBIT_RADIUS } from './orbit.js';
 import { computeZonalMean, computeArcCrossSection, renderCrossSection, samplePanel, sampleSeries, niceTicks, cropSectionTop } from './cross_section.js';
 import { greatCircleArc, linearLatLonArc, latLonToVec3, gcDistanceKm, greatCircleMidpoint, linearLatLonMidpoint, threePointArc } from './arc.js';
-import { loadManifest, onFieldLoaded, onTileProgress, isReady as era5Ready, prefetchField, cachedMonth, registerClamps, setActivePeriod, getActivePeriod, getManifest, perYearHasMonth, latestPerYearMonth, activePeriodLabel, windowMonths, windowSlots, windowYearsLabel } from './era5.js';
+import { loadManifest, onFieldLoaded, onTileProgress, isReady as era5Ready, prefetchField, dropIdleTiles, cachedMonth, registerClamps, setActivePeriod, getActivePeriod, getManifest, perYearHasMonth, latestPerYearMonth, activePeriodLabel, windowMonths, windowSlots, windowYearsLabel } from './era5.js';
 import { decompose, annualMeanFrom, aggregatedDecompositionRange } from './decompose.js';
 import { HoverProbe } from './hover.js';
 import { computeMassStreamfunction, computeAngularMomentum, computeBruntVaisala, computeGeostrophicWind, N2_INGREDIENTS, PSI_INGREDIENTS } from './diagnostics.js';
@@ -38,7 +38,7 @@ import { computeLorenzCycle, LORENZ_INGREDIENTS } from './lorenz.js';
 import { buildMBudgetView } from './m_budget.js';
 import { buildQBudgetView } from './q_budget.js';
 import { buildHBudgetView } from './h_budget.js';
-import { buildTransportView, transportSlots, transportTilesMissing, TRANSPORT_INGREDIENTS } from './transport.js';
+import { buildTransportView, transportProgress, transportSlots, transportTilesMissing, TRANSPORT_INGREDIENTS } from './transport.js';
 import { sourceFromState, sourceKey, sourceYears, sourceMonth, shiftSource, sourceWindow, sourceLevels,
          hasTransients, TRANSIENT_TOP } from './diag_source.js';
 import { ParcelField } from './parcels.js';
@@ -268,6 +268,10 @@ class GlobeApp {
         delete urlPatch.viewMode;
         if (Object.keys(urlPatch).length) Object.assign(this.state, urlPatch);
         if (isPressureOnly(this.state.field)) this.state.vCoord = 'pressure';
+        // A link to another climatology window reads that window from the
+        // start: nothing is fetched, or drawn, from 1991–2020 first.
+        setActivePeriod(this.state.climatologyPeriod);
+        loadManifest(this.state.climatologyPeriod);
 
         this.initScene();
         this.initGlobe();
@@ -326,8 +330,16 @@ class GlobeApp {
 
     // ── ERA5 tile loader bootstrap ───────────────────────────────────
     async bootstrapEra5() {
-        const ok = await loadManifest();
+        const climo = getActivePeriod();
+        const [ok, climoOk] = await Promise.all([loadManifest(), loadManifest(climo)]);
         if (!ok) return;
+        if (!climoOk && getActivePeriod() === climo) {
+            console.warn(`[era5] climatology period ${climo} manifest load failed`);
+            // Show 1991–2020, and say so.
+            this.state.climatologyPeriod = 'default';
+            setActivePeriod('default');
+            this._syncUIFromState();
+        }
         // Register percentile-clamp metadata so spiky fields (vo, d, w, tp)
         // get colorbars based on their bulk distribution rather than isolated
         // topographic / convective extremes.
@@ -395,23 +407,6 @@ class GlobeApp {
                           || (s.compareMode && s.compareYear != null);
         const refPeriod = s.referencePeriod;
         const needsRefPeriod = refPeriod && refPeriod !== 'default' && refPeriod !== '1991-2020';
-        const altClimoPeriod = s.climatologyPeriod && s.climatologyPeriod !== 'default' && s.climatologyPeriod !== '1991-2020';
-        if (altClimoPeriod) {
-            loadManifest(s.climatologyPeriod)
-                .then((ok) => {
-                    if (!ok) return;
-                    setActivePeriod(s.climatologyPeriod);
-                    // Derived / isentropic caches don't key on the active
-                    // period: drop what the first paint computed from the
-                    // default tree (setState does the same on a switch).
-                    invalidateIsentropicCache();
-                    this._invalidateWind();
-                    this._refreshFieldPickers();
-                    this.updateField();
-                    this._refreshDiagPanels();
-                })
-                .catch((err) => console.warn(`[era5] climatology period ${s.climatologyPeriod} manifest load failed:`, err));
-        }
         if (needsRefPeriod) {
             loadManifest(refPeriod)
                 .then((ok) => { if (ok) this.updateField(); })
@@ -2346,6 +2341,9 @@ class GlobeApp {
         if (isPressureOnly(patch.field ?? this.state.field)
             && (patch.vCoord ?? this.state.vCoord) === 'theta') patch.vCoord = 'pressure';
         Object.assign(this.state, patch);
+        // Months fetched ahead for the panels as they were (~90 MB) are no
+        // longer worth having; what is now open asks for its own.
+        if (['showXSection', 'xsDiag', 'showLorenz', 'climatologyPeriod', 'year', 'customRange'].some((k) => k in patch)) dropIdleTiles();
         if ((patch.year ?? patch.customRange ?? patch.compareYear) != null) this._loadPerYearNow?.();
         if ('field' in patch) {
             // Manual colorbar override almost certainly doesn't apply to the
@@ -2638,6 +2636,8 @@ class GlobeApp {
                 loadManifest(patch.climatologyPeriod).then((ok) => {
                     if (ok) {
                         this.updateField();
+                        // Open panels couldn't ask for this window's tiles yet.
+                        this._refreshDiagPanels();
                         // σ-anom availability depends on the newly-loaded
                         // manifest's has_std flags — re-evaluate once it lands.
                         this._refreshZscoreAvailability?.();
@@ -2829,7 +2829,7 @@ class GlobeApp {
                     const others = [1,2,3,4,5,6,7,8,9,10,11,12].filter(m => m !== this.state.month);
                     for (const L of LEVELS) {
                         for (const name of ingredients) {
-                            prefetchField(name, { level: L, months: others });
+                            prefetchField(name, { level: L, months: others, idle: true });
                         }
                     }
                 }, 1500);
@@ -3093,11 +3093,12 @@ class GlobeApp {
     /** Active-climatology ingredient tiles on `levels`: the displayed
      *  month(s), then (allMonths) the rest of the year. */
     _prefetchClimoIngredients(ing, allMonths, first = this._diagMonths(), levels = LEVELS) {
-        for (const months of (allMonths && first.length < 12 ? [first, undefined] : [first])) {
+        for (const idle of (allMonths && first.length < 12 ? [false, true] : [false])) {
+            const months = idle ? undefined : first;
             for (const L of levels) {
-                for (const name of ing.pl || []) prefetchField(name, { level: L, months });
+                for (const name of ing.pl || []) prefetchField(name, { level: L, months, idle });
             }
-            for (const name of ing.sl || []) prefetchField(name, { months });
+            for (const name of ing.sl || []) prefetchField(name, { months, idle });
         }
     }
 
@@ -4191,7 +4192,10 @@ class GlobeApp {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         const n = this._transportMonths().length;
-        const msg = notice || `Loading tiles for the transport panel (${n} month${n > 1 ? 's' : ''})…`;
+        const got = notice || !treeKnown ? null : transportProgress(this.state.month, {
+            average: this._transportAverage(), seasonal: this.state.seasonal, source: this._diagSource() });
+        const msg = notice || (got ? `Loading transport tiles: ${got.have} of ${got.need}`
+            : `Loading tiles for the transport panel (${n} month${n > 1 ? 's' : ''})…`);
         // Word-wrap to the canvas: the notices name a tree and its tiles.
         const lines = [];
         for (const word of msg.split(' ')) {

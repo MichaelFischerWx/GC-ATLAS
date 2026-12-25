@@ -347,6 +347,25 @@ export function transportSlots(month, { average = 'month', seasonal = false } = 
     return windowSlots(month, transportWindow(average, seasonal));
 }
 
+/** Tiles in and needed, { have, need }, of a view still loading; null for a
+ *  composite (its years' tiles only count once they are averaged). */
+export function transportProgress(month, { average = 'month', seasonal = false, source = null } = {}) {
+    if (source && source.year == null) return null;
+    const levels = sourceLevels([source], TRANSPORT_INGREDIENTS.pl);
+    const around = new Set();                       // months the storage tendencies read
+    let have = 0, need = 0;
+    const count = (tile) => { need += 1; if (tile) have += 1; };
+    for (const { month: m, src } of sourceWindow(source, month, transportWindow(average, seasonal))) {
+        for (const n of TRANSPORT_INGREDIENTS.pl) for (const L of levels) count(sourceMonth(n, m, L, src));
+        for (const n of TRANSPORT_INGREDIENTS.sl) {
+            if (n !== 'tcwv' && (n !== 'sp' || src)) count(sourceMonth(n, m, null, src));
+        }
+        around.add(((m + 10) % 12) + 1).add(m).add((m % 12) + 1);
+    }
+    for (const m of around) { count(climoMonth('sp', m)); count(climoMonth('tcwv', m)); }
+    return { have, need };
+}
+
 const COLORS = {
     total:   '#E6EFE9',   // paper
     atmos:   '#2DBDA0',   // emerald-bright
